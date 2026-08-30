@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
@@ -140,6 +140,7 @@ public sealed class MainViewModel : ObservableObject
 
     public UpdateCheckCoordinator UpdateChecks { get; }
     public CloudHttpClientFactory CloudHttpClients { get; }
+    public UpdateDownloadService UpdateDownloader { get; }
     public FeedbackService FeedbackService { get; }
     public DropsHostService DropsHost { get; } = new();
     public PlatformLogSession DropsLogSession { get; }
@@ -283,6 +284,7 @@ public sealed class MainViewModel : ObservableObject
         DropsLogSession = dropsLogSession ?? new PlatformLogSession(AppPaths.Current.LogsDir);
         _settings = AppSettings.Load();
         CloudHttpClients = new CloudHttpClientFactory(_settings);
+        UpdateDownloader = new UpdateDownloadService(CloudHttpClients);
         FeedbackService = new FeedbackService(_settings, httpClients: CloudHttpClients);
         DropsHost.ConfigureProxy(new DropsProxySettings(_settings.EnableProxy, _settings.ProxyUrl, _settings.FallbackDirect));
         DropsHost.EventReceived += (sender, message) =>

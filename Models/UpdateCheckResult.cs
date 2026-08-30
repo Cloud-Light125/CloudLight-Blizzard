@@ -1,4 +1,4 @@
-namespace CloudLightBlizzard.Models;
+﻿namespace CloudLightBlizzard.Models;
 
 public enum UpdateCheckResultStatus
 {
@@ -29,6 +29,7 @@ public sealed class UpdateCheckResult
     public string ReleaseUrl { get; init; } = "";
     public DateTimeOffset? PublishedAt { get; init; }
     public string? InstallerDownloadUrl { get; init; }
+    public long InstallerSize { get; init; }
     public string? ErrorMessage { get; init; }
     public UpdateFailureKind FailureKind { get; init; }
     public DateTimeOffset? RetryAt { get; init; }

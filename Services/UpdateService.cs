@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -18,7 +18,7 @@ public interface IUpdateService
 
 public sealed class UpdateService : IUpdateService, IDisposable
 {
-    public const string GitHubOwner = "yundan125";
+    public const string GitHubOwner = "Cloud-Light125";
     public const string GitHubRepository = "CloudLight-Blizzard";
     public static string LatestReleaseApiUrl =>
         new Uri(new Uri(CloudServiceConfiguration.DefaultBaseUrl), "v1/update/latest").AbsoluteUri;
@@ -138,9 +138,9 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 throw new InvalidOperationException("无法读取当前程序集版本。");
 
             var installerName = $"CloudLight-Blizzard-{latestText}-win-x64-Setup.exe";
-            var installerUrl = release.Assets?
-                .FirstOrDefault(asset => string.Equals(asset.Name, installerName, StringComparison.OrdinalIgnoreCase))?
-                .DownloadUrl;
+            var installerAsset = release.Assets?
+                .FirstOrDefault(asset => string.Equals(asset.Name, installerName, StringComparison.OrdinalIgnoreCase));
+            var installerUrl = installerAsset?.DownloadUrl;
 
             return new UpdateCheckResult
             {
@@ -154,6 +154,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 PublishedAt = release.PublishedAt,
                 InstallerDownloadUrl = ValidateRepositoryUrl(installerUrl, "/releases/download/") is { Length: > 0 } url
                     ? url : null,
+                InstallerSize = installerAsset is { Size: > 0 } ? installerAsset.Size : 0,
             };
             }
         }

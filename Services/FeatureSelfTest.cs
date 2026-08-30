@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -407,12 +407,12 @@ public static class FeatureSelfTest
               "tag": "v1.0.1",
               "name": "CloudLight Blizzard 1.0.1",
               "notes": "修复与改进",
-              "htmlUrl": "https://github.com/yundan125/CloudLight-Blizzard/releases/tag/v1.0.1",
+              "htmlUrl": "https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/tag/v1.0.1",
               "publishedAt": "2026-08-14T08:00:00Z",
               "assets": [
                 {
                   "name": "CloudLight-Blizzard-1.0.1-win-x64-Setup.exe",
-                  "downloadUrl": "https://github.com/yundan125/CloudLight-Blizzard/releases/download/v1.0.1/CloudLight-Blizzard-1.0.1-win-x64-Setup.exe",
+                  "downloadUrl": "https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/download/v1.0.1/CloudLight-Blizzard-1.0.1-win-x64-Setup.exe",
                   "size": 123456
                 }
               ]
@@ -460,6 +460,53 @@ public static class FeatureSelfTest
             Assert(olderRemote.Status == UpdateCheckResultStatus.Success && !olderRemote.HasUpdate &&
                    olderRemote.LatestVersion == "2.0.6" && olderRemote.FailureKind == UpdateFailureKind.None,
                 "local 2.0.7 newer than remote 2.0.6 is a successful up-to-date result");
+        }
+
+        var installerBytes = new byte[32 * 1024];
+        installerBytes[0] = (byte)'M';
+        installerBytes[1] = (byte)'Z';
+        var routedUris = new List<Uri?>();
+        var downloadSettings = new AppSettings
+        {
+            EnableProxy = true,
+            ProxyUrl = "http://127.0.0.1:7897",
+            FallbackDirect = false,
+        };
+        using (var routed = new CloudHttpClientFactory(
+                   downloadSettings,
+                   Path.Combine(workspace, "update-download-network.log"),
+                   proxyUri =>
+                   {
+                       routedUris.Add(proxyUri);
+                       return new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+                       {
+                           Content = new ByteArrayContent(installerBytes),
+                       }));
+                   }))
+        {
+            var downloader = new UpdateDownloadService(routed);
+            UpdateDownloadProgress? lastProgress = null;
+            var progress = new InlineProgress<UpdateDownloadProgress>(value => lastProgress = value);
+            var downloadResult = new UpdateCheckResult
+            {
+                Status = UpdateCheckResultStatus.Success,
+                CurrentVersion = "2.0.7",
+                LatestVersion = "2.0.8",
+                HasUpdate = true,
+                ReleaseUrl = "https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/tag/v2.0.8",
+                InstallerDownloadUrl =
+                    "https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/download/v2.0.8/CloudLight-Blizzard-2.0.8-win-x64-Setup.exe",
+                InstallerSize = installerBytes.Length,
+            };
+            var downloaded = await downloader.DownloadInstallerAsync(downloadResult, progress);
+            Assert(File.Exists(downloaded) && File.ReadAllBytes(downloaded).AsSpan().SequenceEqual(installerBytes),
+                "online update streams the installer to disk");
+            Assert(routedUris.Any(uri => uri is not null && uri.Host == "127.0.0.1" && uri.Port == 7897),
+                "online update uses the configured application proxy");
+            Assert(lastProgress?.Percentage == 100 && lastProgress.BytesReceived == installerBytes.Length,
+                "online update reports complete download progress");
+            Assert(!File.Exists(downloaded + ".partial"), "online update leaves no partial file after success");
+            File.Delete(downloaded);
         }
 
         using (var client = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
@@ -1518,8 +1565,15 @@ public static class FeatureSelfTest
         CurrentVersion = "1.0.0",
         LatestVersion = latestVersion,
         HasUpdate = hasUpdate,
-        ReleaseUrl = $"https://github.com/yundan125/CloudLight-Blizzard/releases/tag/v{latestVersion}",
+        ReleaseUrl = $"https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/tag/v{latestVersion}",
     };
+
+    private sealed class InlineProgress<T> : IProgress<T>
+    {
+        private readonly Action<T> _report;
+        public InlineProgress(Action<T> report) => _report = report;
+        public void Report(T value) => _report(value);
+    }
 
     private sealed class StubHttpHandler : HttpMessageHandler
     {

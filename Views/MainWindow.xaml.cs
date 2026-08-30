@@ -1,6 +1,7 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
@@ -164,22 +165,15 @@ public partial class MainWindow : Window
         if (automatic && !IsVisible) return;
         if (outcome.Kind == UpdateCheckOutcomeKind.UpdateAvailable && outcome.Result is { } result)
         {
-            var dialog = new UpdateDialog(result) { Owner = this };
+            var dialog = new UpdateDialog(result, _vm.UpdateDownloader) { Owner = this };
             dialog.ShowDialog();
             if (dialog.SkipVersion) _vm.UpdateChecks.SkipVersion(result.LatestVersion);
             _settingsPage.RefreshUpdateInfo();
-            if (dialog.Action == UpdateDialogAction.OpenRelease && !string.IsNullOrWhiteSpace(result.ReleaseUrl))
-            {
-                try
-                {
-                    Process.Start(new ProcessStartInfo { FileName = result.ReleaseUrl, UseShellExecute = true });
-                }
-                catch
-                {
-                    MessageBox.Show("无法打开系统浏览器，请稍后重试。", "前往更新",
-                        MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-            }
+            if (dialog.Action == UpdateDialogAction.OpenRelease)
+                OpenUpdateRelease(result.ReleaseUrl);
+            else if (dialog.Action == UpdateDialogAction.InstallDownloaded &&
+                     !string.IsNullOrWhiteSpace(dialog.DownloadedInstallerPath))
+                InstallDownloadedUpdate(dialog.DownloadedInstallerPath);
             return;
         }
 
@@ -194,6 +188,45 @@ public partial class MainWindow : Window
         else if (outcome.Kind == UpdateCheckOutcomeKind.Failed)
             MessageBox.Show(outcome.Result?.ErrorMessage ?? "暂时无法连接更新服务器。", "暂时无法检查更新",
                 MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    internal void OpenUpdateRelease(string? releaseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(releaseUrl)) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = releaseUrl, UseShellExecute = true });
+        }
+        catch
+        {
+            MessageBox.Show("无法打开系统浏览器，请稍后重试。", "打开更新链接",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+    }
+
+    internal bool InstallDownloadedUpdate(string installerPath)
+    {
+        if (string.IsNullOrWhiteSpace(installerPath) || !File.Exists(installerPath))
+        {
+            MessageBox.Show("已下载的安装程序不存在，请重新下载。", "在线更新",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = installerPath, UseShellExecute = true });
+            _exitRequested = true;
+            BeginExit();
+            Close();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"无法启动更新安装程序：{ex.Message}", "在线更新",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
     }
 
     private void SelectSavedSection()

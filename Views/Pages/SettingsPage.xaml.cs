@@ -1,7 +1,8 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using CloudLightBlizzard.Models;
 using CloudLightBlizzard.Services;
 using CloudLightBlizzard.Services.Overwatch;
 using CloudLightBlizzard.Services.Drops;
@@ -16,6 +17,8 @@ public partial class SettingsPage : UserControl
     private bool _loading = true;
     private NetworkDiagnosticReport? _lastNetworkDiagnostic;
     private CancellationTokenSource? _networkDiagnosticCancellation;
+    private UpdateCheckResult? _availableUpdate;
+    private bool _isDownloadingUpdate;
     public SettingsPage() => InitializeComponent();
     public void Initialize(MainViewModel vm)
     {
@@ -178,10 +181,105 @@ public partial class SettingsPage : UserControl
 
     private async void OnCheckUpdate(object sender, RoutedEventArgs e)
     {
-        if (_vm == null || _vm.UpdateChecks.IsChecking) return;
+        if (_vm == null || _vm.UpdateChecks.IsChecking || _isDownloadingUpdate) return;
+        try
+        {
+            var outcome = await _vm.UpdateChecks.CheckAsync(UpdateCheckMode.Manual);
+            if (outcome.Kind == UpdateCheckOutcomeKind.UpdateAvailable && outcome.Result is { } result)
+            {
+                _availableUpdate = result;
+                UpdateAvailablePanel.Visibility = Visibility.Visible;
+                UpdateAvailableText.Text = $"发现新版本 {result.LatestVersion}";
+                UpdateDownloadPanel.Visibility = Visibility.Collapsed;
+                OpenUpdateLinkButton.IsEnabled = !string.IsNullOrWhiteSpace(result.ReleaseUrl);
+                OnlineUpdateButton.IsEnabled = !string.IsNullOrWhiteSpace(result.InstallerDownloadUrl);
+            }
+            else
+            {
+                ClearAvailableUpdate();
+                if (outcome.Kind == UpdateCheckOutcomeKind.UpToDate)
+                    MessageBox.Show($"当前版本：{_vm.UpdateChecks.CurrentVersion}", "已是最新版本",
+                        MessageBoxButton.OK, MessageBoxImage.Information);
+                else if (outcome.Kind == UpdateCheckOutcomeKind.NoRelease)
+                    MessageBox.Show("当前没有可用的正式版本更新。", "软件更新",
+                        MessageBoxButton.OK, MessageBoxImage.Information);
+                else if (outcome.Kind == UpdateCheckOutcomeKind.Failed)
+                    MessageBox.Show(outcome.Result?.ErrorMessage ?? "暂时无法连接更新服务器。", "暂时无法检查更新",
+                        MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            RefreshUpdateInfo();
+        }
+    }
+
+    private void OnOpenUpdateLink(object sender, RoutedEventArgs e)
+    {
+        if (_isDownloadingUpdate || _availableUpdate is null) return;
         if (Window.GetWindow(this) is MainWindow mainWindow)
-            await mainWindow.CheckForUpdatesManuallyAsync();
-        RefreshUpdateInfo();
+            mainWindow.OpenUpdateRelease(_availableUpdate.ReleaseUrl);
+    }
+
+    private async void OnOnlineUpdate(object sender, RoutedEventArgs e)
+    {
+        if (_vm == null || _availableUpdate is null || _isDownloadingUpdate ||
+            string.IsNullOrWhiteSpace(_availableUpdate.InstallerDownloadUrl))
+            return;
+
+        _isDownloadingUpdate = true;
+        UpdateDownloadPanel.Visibility = Visibility.Visible;
+        UpdateDownloadProgressBar.Value = 0;
+        UpdateDownloadProgressBar.IsIndeterminate = _availableUpdate.InstallerSize <= 0;
+        UpdateDownloadText.Text = "正在下载安装包…";
+        UpdateCheckingState();
+
+        try
+        {
+            var progress = new Progress<UpdateDownloadProgress>(RenderUpdateDownloadProgress);
+            var path = await _vm.UpdateDownloader.DownloadInstallerAsync(
+                _availableUpdate, progress, CancellationToken.None);
+            if (Window.GetWindow(this) is MainWindow mainWindow)
+            {
+                if (mainWindow.InstallDownloadedUpdate(path)) return;
+            }
+            throw new InvalidOperationException("安装程序无法启动，请使用“打开更新链接”手动更新。");
+        }
+        catch (Exception ex)
+        {
+            UpdateDownloadText.Text = "在线更新下载失败。";
+            MessageBox.Show(ex.Message, "在线更新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            _isDownloadingUpdate = false;
+            UpdateCheckingState();
+        }
+    }
+
+    private void RenderUpdateDownloadProgress(UpdateDownloadProgress value)
+    {
+        if (value.Percentage is { } percentage)
+        {
+            UpdateDownloadProgressBar.IsIndeterminate = false;
+            UpdateDownloadProgressBar.Value = percentage;
+            var total = value.TotalBytes is > 0
+                ? $" / {UpdateDownloadService.FormatBytes(value.TotalBytes.Value)}"
+                : "";
+            UpdateDownloadText.Text =
+                $"正在下载：{percentage}% · {UpdateDownloadService.FormatBytes(value.BytesReceived)}{total}";
+        }
+        else
+        {
+            UpdateDownloadProgressBar.IsIndeterminate = true;
+            UpdateDownloadText.Text =
+                $"正在下载：{UpdateDownloadService.FormatBytes(value.BytesReceived)}";
+        }
+    }
+
+    private void ClearAvailableUpdate()
+    {
+        _availableUpdate = null;
+        UpdateAvailablePanel.Visibility = Visibility.Collapsed;
+        UpdateDownloadPanel.Visibility = Visibility.Collapsed;
     }
 
     private void OnRestoreSkippedUpdate(object sender, RoutedEventArgs e)
@@ -199,7 +297,15 @@ public partial class SettingsPage : UserControl
     private void UpdateCheckingState()
     {
         if (_vm == null) return;
-        CheckUpdateButton.IsEnabled = !_vm.UpdateChecks.IsChecking;
+        CheckUpdateButton.IsEnabled = !_vm.UpdateChecks.IsChecking && !_isDownloadingUpdate;
         CheckUpdateButton.Content = _vm.UpdateChecks.IsChecking ? "正在检查…" : "检查更新";
+        if (_availableUpdate is not null)
+        {
+            OpenUpdateLinkButton.IsEnabled = !_isDownloadingUpdate &&
+                !string.IsNullOrWhiteSpace(_availableUpdate.ReleaseUrl);
+            OnlineUpdateButton.IsEnabled = !_isDownloadingUpdate &&
+                !string.IsNullOrWhiteSpace(_availableUpdate.InstallerDownloadUrl);
+            OnlineUpdateButton.Content = _isDownloadingUpdate ? "正在下载…" : "在线更新";
+        }
     }
 }
