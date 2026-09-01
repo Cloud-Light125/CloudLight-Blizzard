@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net8.0-windows10.0.18362.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
@@ -12,10 +12,10 @@
     <RootNamespace>CloudLightBlizzard</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>2.0.10</Version>
-    <AssemblyVersion>2.0.10.0</AssemblyVersion>
-    <FileVersion>2.0.10.0</FileVersion>
-    <InformationalVersion>2.0.10</InformationalVersion>
+    <Version>2.1.0</Version>
+    <AssemblyVersion>2.1.0.0</AssemblyVersion>
+    <FileVersion>2.1.0.0</FileVersion>
+    <InformationalVersion>2.1.0</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Authors>CloudLight</Authors>
     <Company>CloudLight</Company>
@@ -27,13 +27,26 @@
   <!-- 开 UseWindowsForms 只为用 NotifyIcon 托盘;移除它自动注入的全局 using,
        免得 System.Windows.Forms/System.Drawing 与 WPF 的 MessageBox/Application/Brushes 冲突。
        托盘那一个文件里手动全限定即可。 -->
+  <PropertyGroup>
+    <BuildCommit Condition="'$(BuildCommit)' == ''">unknown</BuildCommit>
+    <BuildTimestamp Condition="'$(BuildTimestamp)' == ''">unknown</BuildTimestamp>
+    <BilibiliUiSchema Condition="'$(BilibiliUiSchema)' == ''">2</BilibiliUiSchema>
+  </PropertyGroup>
+
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
   </ItemGroup>
 
   <ItemGroup>
+    <AssemblyMetadata Include="BuildCommit" Value="$(BuildCommit)" />
+    <AssemblyMetadata Include="BuildTimestamp" Value="$(BuildTimestamp)" />
+    <AssemblyMetadata Include="BilibiliUiSchema" Value="$(BilibiliUiSchema)" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.7" />
+    <PackageReference Include="CommunityToolkit.WinUI.Notifications" Version="7.1.2" />
   </ItemGroup>
 
   <ItemGroup>
@@ -45,6 +58,16 @@
     <Content Include="THIRD_PARTY_NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="Integrations\Drops\twitch\core\LICENSE">
       <Link>THIRD_PARTY_LICENSES\TwitchDropsMiner-MIT.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="Integrations\Drops\bilibili\LICENSE">
+      <Link>THIRD_PARTY_LICENSES\BiliBiliDropsMiner-MIT.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="Integrations\Drops\bilibili\licenses\**\*">
+      <Link>THIRD_PARTY_LICENSES\Bilibili\%(RecursiveDir)%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>

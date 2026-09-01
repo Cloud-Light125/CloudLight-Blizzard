@@ -10,18 +10,27 @@ public sealed record NetworkDiagnosticReport(
     DateTimeOffset CompletedAt,
     CloudNetworkProbeResult Proxy,
     CloudNetworkProbeResult Announcement,
-    CloudNetworkProbeResult Update)
+    CloudNetworkProbeResult Update,
+    CloudNetworkProbeResult? Soop = null,
+    CloudNetworkProbeResult? Twitch = null,
+    CloudNetworkProbeResult? Bilibili = null)
 {
     public string ToDisplayText() => string.Join(Environment.NewLine,
         Format("代理", Proxy, proxyLine: true),
         Format("公告服务", Announcement),
-        Format("更新服务", Update));
+        Format("更新服务", Update),
+        Soop is null ? "SOOP：未执行" : Format("SOOP", Soop),
+        Twitch is null ? "Twitch：未执行" : Format("Twitch", Twitch),
+        Bilibili is null ? "哔哩哔哩：未执行" : Format("哔哩哔哩", Bilibili));
 
     public IEnumerable<string> ToCopyLines()
     {
         yield return CopyLine("代理检测", Proxy);
         yield return CopyLine("公告服务", Announcement);
         yield return CopyLine("更新服务", Update);
+        if (Soop is not null) yield return CopyLine("SOOP", Soop);
+        if (Twitch is not null) yield return CopyLine("Twitch", Twitch);
+        if (Bilibili is not null) yield return CopyLine("哔哩哔哩", Bilibili);
     }
 
     private static string Format(string name, CloudNetworkProbeResult result, bool proxyLine = false)
@@ -33,6 +42,8 @@ public sealed record NetworkDiagnosticReport(
         if (!result.Success && name == "更新服务" &&
             result.Message == "GitHub API 请求频率限制")
             return $"{name}：受限{elapsed}{route} · {result.Message}";
+        if (!result.Success && string.Equals(result.Message, "连接超时", StringComparison.Ordinal))
+            return $"{name}：直连超时{elapsed}{route}";
         return result.Success
             ? $"{name}：{(proxyLine ? "可用" : "正常")}{elapsed}{route}"
             : $"{name}：失败{elapsed}{route} · {result.Message}";
@@ -66,11 +77,14 @@ public sealed class NetworkDiagnosticService
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(15);
     private readonly AppSettings _settings;
     private readonly CloudHttpClientFactory _httpClients;
+    private readonly Func<HttpClient> _directClientFactory;
 
-    public NetworkDiagnosticService(AppSettings settings, CloudHttpClientFactory httpClients)
+    public NetworkDiagnosticService(AppSettings settings, CloudHttpClientFactory httpClients,
+        Func<HttpClient>? directClientFactory = null)
     {
         _settings = settings;
         _httpClients = httpClients;
+        _directClientFactory = directClientFactory ?? CreateDirectClient;
     }
 
     public async Task<NetworkDiagnosticReport> RunAsync(CancellationToken cancellationToken = default)
@@ -90,9 +104,24 @@ public sealed class NetworkDiagnosticService
             token => _httpClients.ProbeGetAsync(() => UpdateService.CreateLatestReleaseRequest(updateEndpoint),
                 "diagnostic-update", status => IsSuccess(status) || status == HttpStatusCode.NotFound, token),
             DefaultRoute(), cancellationToken);
-        await Task.WhenAll(announcementTask, updateTask).ConfigureAwait(false);
+        var soopTask = ProbeWithTimeoutAsync(
+            token => _httpClients.ProbeGetAsync(
+                () => new HttpRequestMessage(HttpMethod.Get, "https://www.sooplive.com/"),
+                "diagnostic-soop", status => IsSuccess(status) || (int)status is >= 300 and < 400, token),
+            DefaultRoute(), cancellationToken);
+        var twitchTask = ProbeWithTimeoutAsync(
+            token => _httpClients.ProbeGetAsync(
+                () => new HttpRequestMessage(HttpMethod.Get, "https://www.twitch.tv/"),
+                "diagnostic-twitch", status => IsSuccess(status) || (int)status is >= 300 and < 400, token),
+            DefaultRoute(), cancellationToken);
+        var bilibiliRoute = BilibiliRoute();
+        var bilibiliTask = ProbeWithTimeoutAsync(
+            ProbeBilibiliAsync, bilibiliRoute, cancellationToken);
+        await Task.WhenAll(announcementTask, updateTask, soopTask, twitchTask, bilibiliTask).ConfigureAwait(false);
         return new NetworkDiagnosticReport(DateTimeOffset.Now, proxy,
-            await announcementTask.ConfigureAwait(false), await updateTask.ConfigureAwait(false));
+            await announcementTask.ConfigureAwait(false), await updateTask.ConfigureAwait(false),
+            await soopTask.ConfigureAwait(false), await twitchTask.ConfigureAwait(false),
+            await bilibiliTask.ConfigureAwait(false));
     }
 
     public string BuildCopyText(RuntimeDiagnosticContext context, NetworkDiagnosticReport? report)
@@ -124,6 +153,9 @@ public sealed class NetworkDiagnosticService
             $"Twitch 最后成功：{context.Drops.TwitchLastSuccess}",
             $"YouTube：{context.Drops.YouTubeStatus}",
             $"YouTube 最后成功：{context.Drops.YouTubeLastSuccess}",
+            $"哔哩哔哩：{context.Drops.BilibiliStatus}",
+            $"哔哩哔哩最后成功：{context.Drops.BilibiliLastSuccess}",
+            $"哔哩哔哩网络模式：{BilibiliRoute()}（Use Global Proxy={_settings.BilibiliUseProxy}; Global Proxy Enabled={BilibiliGlobalProxyEnabled()}; Fallback Direct={_settings.FallbackDirect}；Worker 清理代理环境变量，HTTP 客户端 trust_env=false）",
         ]);
         if (!string.IsNullOrWhiteSpace(context.Drops.RecentNetworkError))
             lines.Add($"最近网络错误：{context.Drops.RecentNetworkError}");
@@ -139,7 +171,104 @@ public sealed class NetworkDiagnosticService
     }
 
     private string DefaultRoute() => _settings.EnableProxy ? "Proxy" : "Direct";
+    private bool BilibiliGlobalProxyEnabled() => _settings.EnableProxy &&
+        ProxyValidator.TryNormalize(_settings.ProxyUrl, out _, out _);
+    private string BilibiliRoute() => _settings.BilibiliUseProxy && BilibiliGlobalProxyEnabled()
+        ? "Proxy" : "Direct";
     private static bool IsSuccess(HttpStatusCode status) => (int)status is >= 200 and < 300;
+
+    private async Task<CloudNetworkProbeResult> ProbeBilibiliAsync(CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        var route = BilibiliRoute();
+        using var client = CreateBilibiliClient();
+        try
+        {
+            return await ProbeBilibiliAttemptAsync(client, route, stopwatch, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return route == "Proxy" && _settings.FallbackDirect
+                ? await ProbeBilibiliFallbackAsync(stopwatch, cancellationToken).ConfigureAwait(false)
+                : BilibiliNetworkFailure(route, stopwatch, "连接超时");
+        }
+        catch (HttpRequestException)
+        {
+            return route == "Proxy" && _settings.FallbackDirect
+                ? await ProbeBilibiliFallbackAsync(stopwatch, cancellationToken).ConfigureAwait(false)
+                : BilibiliNetworkFailure(route, stopwatch, route == "Proxy" ? "代理失败" : "直连失败");
+        }
+        catch
+        {
+            return BilibiliNetworkFailure(route, stopwatch, "诊断请求失败");
+        }
+    }
+
+    private static async Task<CloudNetworkProbeResult> ProbeBilibiliAttemptAsync(
+        HttpClient client, string route, Stopwatch stopwatch, CancellationToken cancellationToken)
+    {
+        using var response = await client.GetAsync("https://live.bilibili.com/",
+            HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        var status = response.StatusCode;
+        var success = (int)status is >= 200 and < 400;
+        return new CloudNetworkProbeResult(success, route, stopwatch.ElapsedMilliseconds,
+            (int)status, null, success ? "正常" : $"HTTP {(int)status}");
+    }
+
+    private async Task<CloudNetworkProbeResult> ProbeBilibiliFallbackAsync(
+        Stopwatch stopwatch, CancellationToken cancellationToken)
+    {
+        using var direct = _directClientFactory();
+        try
+        {
+            return await ProbeBilibiliAttemptAsync(direct, "DirectFallback", stopwatch, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return BilibiliFallbackFailure(stopwatch, "连接超时");
+        }
+        catch (HttpRequestException)
+        {
+            return BilibiliFallbackFailure(stopwatch, "代理和直连回退均失败");
+        }
+        catch
+        {
+            return BilibiliFallbackFailure(stopwatch, "代理和直连回退均失败");
+        }
+    }
+
+    private static CloudNetworkProbeResult BilibiliNetworkFailure(
+        string route, Stopwatch stopwatch, string message) =>
+        new(false, route, stopwatch.ElapsedMilliseconds, null,
+            route == "Proxy" ? CloudNetworkFailureKind.ProxyConnectionFailed
+                : CloudNetworkFailureKind.DirectConnectionFailed,
+            message);
+
+    private static CloudNetworkProbeResult BilibiliFallbackFailure(
+        Stopwatch stopwatch, string message) =>
+        new(false, "Proxy→DirectFallback", stopwatch.ElapsedMilliseconds, null,
+            CloudNetworkFailureKind.ProxyAndDirectConnectionFailed, message);
+
+    private HttpClient CreateBilibiliClient()
+    {
+        if (BilibiliRoute() != "Proxy" || !ProxyValidator.TryNormalize(_settings.ProxyUrl, out var normalized, out _))
+            return _directClientFactory();
+        return new HttpClient(new HttpClientHandler
+        {
+            UseProxy = true,
+            Proxy = new WebProxy(normalized),
+            AllowAutoRedirect = true,
+        }) { Timeout = ProbeTimeout };
+    }
+
+    private static HttpClient CreateDirectClient() => new(new HttpClientHandler
+    {
+        UseProxy = false,
+        Proxy = null,
+        AllowAutoRedirect = true,
+    }) { Timeout = ProbeTimeout };
 
     private static async Task<CloudNetworkProbeResult> ProbeWithTimeoutAsync(
         Func<CancellationToken, Task<CloudNetworkProbeResult>> probe, string route,

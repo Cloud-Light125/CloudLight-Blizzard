@@ -33,6 +33,7 @@ public sealed class DropsHostService : IAsyncDisposable
     private readonly object _sync = new();
     private bool _disposing;
     private DropsProxySettings _proxySettings = new(false, "", false);
+    private Func<DropsPlatform, string, object?, CancellationToken, Task<JsonElement>>? _requestOverrideForSelfTest;
 
     public event EventHandler<WorkerEvent>? EventReceived;
     public event EventHandler<WorkerSnapshot>? SnapshotChanged;
@@ -63,6 +64,10 @@ public sealed class DropsHostService : IAsyncDisposable
     public async Task<JsonElement> RequestAsync(DropsPlatform platform, string command, object? payload = null,
         CancellationToken cancellationToken = default)
     {
+        var requestOverride = _requestOverrideForSelfTest;
+        if (requestOverride is not null)
+            return await requestOverride(platform, command, payload, cancellationToken).ConfigureAwait(false);
+
         var worker = await EnsureConnectedAsync(platform, cancellationToken).ConfigureAwait(false);
         var id = Guid.NewGuid().ToString("N");
         var completion = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -74,6 +79,9 @@ public sealed class DropsHostService : IAsyncDisposable
             "auto_start" when platform == DropsPlatform.Twitch => 270,
             "auto_start" when platform == DropsPlatform.Soop => 120,
             "claim_reward" when platform == DropsPlatform.Soop => 90,
+            "refresh" when platform == DropsPlatform.Bilibili => 120,
+            "discover" or "claim_reward" when platform == DropsPlatform.Bilibili => 120,
+            "start" when platform == DropsPlatform.Bilibili => 90,
             "stop" or "shutdown" => 40,
             _ => 30,
         }));
@@ -108,6 +116,43 @@ public sealed class DropsHostService : IAsyncDisposable
 
     public Task<JsonElement> StopAsync(DropsPlatform platform, CancellationToken cancellationToken = default) =>
         RequestAsync(platform, "stop", cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// 只重启本服务实际创建并持有的 worker。不会按进程名查杀用户启动的 Python 进程。
+    /// </summary>
+    public async Task RestartAsync(DropsPlatform platform, CancellationToken cancellationToken = default)
+    {
+        WorkerConnection? worker;
+        lock (_sync) _workers.TryGetValue(platform, out worker);
+        if (worker is not null && !worker.Process.HasExited)
+        {
+            worker.Lifecycle = WorkerLifecycle.Stopping;
+            try
+            {
+                using var graceful = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                graceful.CancelAfter(TimeSpan.FromSeconds(8));
+                await RequestAsync(platform, "shutdown", cancellationToken: graceful.Token).ConfigureAwait(false);
+            }
+            catch { }
+            worker.BusinessRunning = false;
+            TryTerminate(worker);
+            try { await worker.Process.WaitForExitAsync(cancellationToken).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+            catch { }
+        }
+        if (worker is not null)
+        {
+            lock (_sync)
+            {
+                if (_workers.TryGetValue(platform, out var current) && ReferenceEquals(current, worker))
+                {
+                    _workers.Remove(platform);
+                    _retiredWorkers.Add(worker);
+                }
+            }
+        }
+
+        await EnsureConnectedAsync(platform, cancellationToken).ConfigureAwait(false);
+    }
 
     public async Task<JsonElement> ClearTwitchAuthenticationAsync(CancellationToken cancellationToken = default)
     {
@@ -170,12 +215,21 @@ public sealed class DropsHostService : IAsyncDisposable
 
     public void ConfigureProxy(DropsProxySettings settings) => _proxySettings = settings;
 
+    internal void ConfigureRequestOverrideForSelfTest(
+        Func<DropsPlatform, string, object?, CancellationToken, Task<JsonElement>>? handler) =>
+        _requestOverrideForSelfTest = handler;
+
     private async Task<WorkerConnection> EnsureConnectedAsync(DropsPlatform platform, CancellationToken cancellationToken)
     {
         lock (_sync)
         {
             if (_workers.TryGetValue(platform, out var connected) && !connected.Process.HasExited)
                 return connected;
+            if (_workers.TryGetValue(platform, out var exited))
+            {
+                _workers.Remove(platform);
+                _retiredWorkers.Add(exited);
+            }
         }
 
         var startInfo = BuildStartInfo(platform);
@@ -239,10 +293,11 @@ public sealed class DropsHostService : IAsyncDisposable
         {
             DropsPlatform.Soop => paths.SoopDropsDir,
             DropsPlatform.YouTube => paths.YouTubeDropsDir,
+            DropsPlatform.Bilibili => paths.BilibiliDropsDir,
             _ => paths.TwitchDropsDir,
         };
         var logFile = Path.Combine(paths.LogsDir, $"drops-{platformName}.log");
-        return new ProcessStartInfo
+        var startInfo = new ProcessStartInfo
         {
             FileName = executable,
             Arguments = $"{scriptArguments}--data-dir {Quote(dataDirectory)} --log-file {Quote(logFile)}",
@@ -257,6 +312,17 @@ public sealed class DropsHostService : IAsyncDisposable
             CreateNoWindow = true,
             WindowStyle = ProcessWindowStyle.Hidden,
         };
+        if (platform == DropsPlatform.Bilibili)
+        {
+            // Bilibili always receives its route explicitly through set_proxy;
+            // never inherit ambient proxy variables from the WPF process.
+            foreach (var variable in new[]
+                     { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy" })
+                startInfo.Environment.Remove(variable);
+            startInfo.Environment["NO_PROXY"] = "*";
+            startInfo.Environment["no_proxy"] = "*";
+        }
+        return startInfo;
     }
 
     private static string? FindDevelopmentWorker(string start, string platformName)
@@ -315,6 +381,7 @@ public sealed class DropsHostService : IAsyncDisposable
                         {
                             DropsPlatform.Twitch => "Twitch 后台无法启动 HTTPS：Python SSL 运行库无法加载。请重新安装 CloudLight Blizzard。",
                             DropsPlatform.YouTube => "Python SSL 组件无法加载，无法访问 YouTube。请重新安装 CloudLight Blizzard。",
+                            DropsPlatform.Bilibili => "Python SSL 组件无法加载，无法访问哔哩哔哩。请重新安装 CloudLight Blizzard。",
                             _ => "Python SSL 组件无法加载，SOOP 后台无法建立 HTTPS 连接。请重新安装 CloudLight Blizzard。",
                         };
                         EventReceived?.Invoke(this, new WorkerEvent(worker.Platform, "runtime_error",

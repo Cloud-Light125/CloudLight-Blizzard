@@ -165,6 +165,45 @@ public sealed class DropsPlatformViewModel : ObservableObject
     public Visibility StartVisibility => Running ? Visibility.Collapsed : Visibility.Visible;
     public Visibility StopVisibility => Running ? Visibility.Visible : Visibility.Collapsed;
 
+    private DropsConnectionState _connectionState = DropsConnectionState.Disconnected;
+    public DropsConnectionState ConnectionState
+    {
+        get => _connectionState;
+        internal set
+        {
+            if (_connectionState == value) return;
+            Set(ref _connectionState, value);
+            Raise(nameof(ConnectionStateText));
+        }
+    }
+    public string ConnectionStateText => ConnectionState switch
+    {
+        DropsConnectionState.Connected => "已连接",
+        DropsConnectionState.Connecting => "连接中",
+        DropsConnectionState.Degraded => "连接质量下降",
+        DropsConnectionState.WaitingRetry => "等待重试",
+        DropsConnectionState.Recovering => "恢复中",
+        DropsConnectionState.Failed => "失败",
+        DropsConnectionState.Stopped => "已停止",
+        _ => "未连接",
+    };
+    private DateTimeOffset? _lastHeartbeatAt;
+    public DateTimeOffset? LastHeartbeatAt { get => _lastHeartbeatAt; internal set => Set(ref _lastHeartbeatAt, value); }
+    private DateTimeOffset? _lastProgressAt;
+    public DateTimeOffset? LastProgressAt { get => _lastProgressAt; internal set => Set(ref _lastProgressAt, value); }
+    private DateTimeOffset? _lastReconnectAt;
+    public DateTimeOffset? LastReconnectAt { get => _lastReconnectAt; internal set => Set(ref _lastReconnectAt, value); }
+    private DateTimeOffset? _nextRetryAt;
+    public DateTimeOffset? NextRetryAt { get => _nextRetryAt; internal set => Set(ref _nextRetryAt, value); }
+    private int _consecutiveFailures;
+    public int ConsecutiveFailures { get => _consecutiveFailures; internal set => Set(ref _consecutiveFailures, Math.Max(0, value)); }
+    private int _reconnectCount;
+    public int ReconnectCount { get => _reconnectCount; internal set => Set(ref _reconnectCount, Math.Max(0, value)); }
+    private WorkerLifecycle _workerLifecycle = WorkerLifecycle.Stopped;
+    public WorkerLifecycle WorkerLifecycle { get => _workerLifecycle; internal set => Set(ref _workerLifecycle, value); }
+    private string _workerHealth = "未运行";
+    public string WorkerHealth { get => _workerHealth; internal set => Set(ref _workerHealth, value); }
+
     public DropsPlatformViewModel(DropsPlatform platform, string name) { Platform = platform; Name = name; }
 }
 
@@ -183,12 +222,17 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
     public DropsPlatformViewModel Soop { get; } = new(DropsPlatform.Soop, "SOOP");
     public DropsPlatformViewModel YouTube { get; } = new(DropsPlatform.YouTube, "YouTube");
     public DropsPlatformViewModel Twitch { get; } = new(DropsPlatform.Twitch, "Twitch");
+    public DropsPlatformViewModel Bilibili { get; } = new(DropsPlatform.Bilibili, "哔哩哔哩");
+    public BilibiliDropsViewModel BilibiliDetails { get; }
     public IReadOnlyList<DropsPlatformViewModel> Platforms { get; }
     public ObservableCollection<DropsRow> Accounts { get; } = new();
     public ObservableCollection<DropsRow> Tasks { get; } = new();
     public ObservableCollection<DropsRow> Inventory { get; } = new();
     public ObservableCollection<DropsRow> Channels { get; } = new();
     public ObservableCollection<DropsRow> History { get; } = new();
+    public ObservableCollection<DropsRecoveryEvent> RecoveryEvents { get; } = new();
+    internal const int RecoveryEventLimit = 10;
+    private readonly object _recoveryEventsSync = new();
     public ObservableCollection<SoopProgressRow> SoopCurrentProgress { get; } = new();
     public ObservableCollection<string> TwitchAvailableGames { get; } = new();
     public ObservableCollection<string> TwitchPriorityChoices { get; } = new();
@@ -227,6 +271,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
     public DateTimeOffset? LastTwitchConnectedAt => _lastTwitchConnectedAt;
     private DateTimeOffset? _lastSoopSuccessfulAt;
     private DateTimeOffset? _lastYouTubeSuccessfulAt;
+    private DateTimeOffset? _lastBilibiliSuccessfulAt;
     private string _soopLastSuccessText = "";
     public string SoopLastSuccessText { get => _soopLastSuccessText; private set { Set(ref _soopLastSuccessText, value); Raise(nameof(SoopLastSuccessVisibility)); } }
     public Visibility SoopLastSuccessVisibility => string.IsNullOrWhiteSpace(SoopLastSuccessText) ? Visibility.Collapsed : Visibility.Visible;
@@ -338,6 +383,14 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
     private string _youtubeCurrentLabel = "YouTube";
     private string _recentNetworkError = "";
     private DateTimeOffset? _recentNetworkErrorAt;
+    private readonly TimeSpan _bilibiliRecoveryDelay = TimeSpan.FromSeconds(60);
+    private readonly object _bilibiliRecoverySync = new();
+    private CancellationTokenSource? _bilibiliRecoveryCts;
+    private Task? _bilibiliRecoveryTask;
+    private bool _bilibiliRecoveryIntent;
+    private bool _bilibiliUserStopped;
+    private bool _bilibiliApplicationStopping;
+    private int _bilibiliRecoveryAttempt;
 
     public DropsQuickStartGuide SoopQuickStart { get; } = new(
         new("①", "添加 SOOP 账号", "首次使用请先添加 SOOP 账号。账号信息仅保存在本机。", "soop_add_account"),
@@ -353,9 +406,50 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         new("①", "Twitch 登录", "首次使用需要通过 Twitch 登录流程完成授权。", "twitch_login"),
         new("②", "设置掉宝偏好", "不确定如何设置时保持默认即可；优先游戏会影响活动和频道顺序。", "twitch_settings"),
         new("③", "启动 Twitch 掉宝", "登录成功不代表当前已经启动掉宝。", "twitch_start"));
+    public DropsQuickStartGuide BilibiliQuickStart { get; } = new(
+        new("①", "登录哔哩哔哩", "使用哔哩哔哩 App 扫描二维码完成登录。", "bilibili_login"),
+        new("②", "添加直播间", "添加直播间 URL 或 Room ID，也可以通过活动发现选择直播间。", "bilibili_room"),
+        new("③", "配置观看方式", "选择标准模式或多 Session 模式，并保存设置。", "bilibili_settings"),
+        new("④", "开始掉宝", "启动后会按当前房间和 Session 配置运行。", "bilibili_start"));
 
     private string _networkProxyStatus = "网络与代理：正在读取设置";
     public string NetworkProxyStatus { get => _networkProxyStatus; private set => Set(ref _networkProxyStatus, value); }
+
+    private DropsPlatform _selectedPlatform = DropsPlatform.Soop;
+    public DropsPlatform SelectedPlatform
+    {
+        get => _selectedPlatform;
+        private set
+        {
+            if (!SetSelectedPlatform(value)) return;
+            Raise(nameof(SoopPanelVisibility));
+            Raise(nameof(YouTubePanelVisibility));
+            Raise(nameof(TwitchPanelVisibility));
+            Raise(nameof(BilibiliPanelVisibility));
+        }
+    }
+
+    public Visibility SoopPanelVisibility => SelectedPlatform == DropsPlatform.Soop
+        ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility YouTubePanelVisibility => SelectedPlatform == DropsPlatform.YouTube
+        ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility TwitchPanelVisibility => SelectedPlatform == DropsPlatform.Twitch
+        ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility BilibiliPanelVisibility => SelectedPlatform == DropsPlatform.Bilibili
+        ? Visibility.Visible : Visibility.Collapsed;
+
+    public void SelectPlatform(DropsPlatform platform)
+    {
+        SelectedPlatform = platform;
+    }
+
+    private bool SetSelectedPlatform(DropsPlatform platform)
+    {
+        if (_selectedPlatform == platform) return false;
+        _selectedPlatform = platform;
+        Raise(nameof(SelectedPlatform));
+        return true;
+    }
 
     private bool _isSoopRefreshing;
     public bool IsSoopRefreshing
@@ -446,23 +540,36 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         _twitchRetryOverride = twitchRetryOverride;
         _soopRetryDelay = soopRetryDelay;
         _soopRetryOverride = soopRetryOverride;
-        Platforms = [Soop, YouTube, Twitch];
+        BilibiliDetails = new BilibiliDropsViewModel(Bilibili);
+        Platforms = [Soop, YouTube, Twitch, Bilibili];
         Twitch.Status = "Twitch 尚未连接";
         Twitch.Summary = "尚未登录 Twitch";
+        BilibiliDetails.PropertyChanged += (_, _) => UpdateBilibiliQuickStart();
+        Bilibili.PropertyChanged += (_, _) => UpdateBilibiliQuickStart();
         _host.SnapshotChanged += OnSnapshotChanged;
         _host.EventReceived += OnEventReceived;
+        UpdateBilibiliQuickStart();
     }
 
-    public void UpdateProxySettings(bool enabled, string proxyUrl, bool fallbackDirect)
+    public void UpdateProxySettings(bool enabled, string proxyUrl, bool fallbackDirect,
+        bool bilibiliUseProxy = false)
     {
+        BilibiliDetails.UpdateNetworkSettings(bilibiliUseProxy, enabled, proxyUrl, fallbackDirect);
         if (!enabled)
         {
             NetworkProxyStatus = "网络与代理：当前直连";
             return;
         }
-        var endpoint = string.IsNullOrWhiteSpace(proxyUrl) ? "尚未填写代理地址" : proxyUrl.Trim();
+        var endpoint = string.IsNullOrWhiteSpace(proxyUrl) ? "尚未填写代理地址" : SafeProxyEndpoint(proxyUrl);
         NetworkProxyStatus = $"网络与代理：已启用 · {endpoint}" +
                              (fallbackDirect ? " · 代理失败时允许直连" : "");
+    }
+
+    private static string SafeProxyEndpoint(string proxyUrl)
+    {
+        if (!ProxyValidator.TryNormalize(proxyUrl, out var normalized, out _)) return "代理地址无效";
+        var uri = new Uri(normalized);
+        return uri.Port > 0 ? $"{uri.Host}:{uri.Port}" : uri.Host;
     }
 
     public void RefreshTemporalStatus(DateTimeOffset now)
@@ -484,6 +591,10 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         SoopLastSuccessText = _lastSoopSuccessfulAt.HasValue ? LastSuccessText(_lastSoopSuccessfulAt, now) : "";
         TwitchLastSuccessText = _lastTwitchConnectedAt.HasValue ? LastSuccessText(_lastTwitchConnectedAt, now) : "";
         YouTubeLastSuccessText = _lastYouTubeSuccessfulAt.HasValue ? LastSuccessText(_lastYouTubeSuccessfulAt, now) : "";
+        RefreshRecoveryProjection(DropsPlatform.Bilibili, now);
+        RefreshRecoveryProjection(DropsPlatform.Soop, now);
+        RefreshRecoveryProjection(DropsPlatform.YouTube, now);
+        RefreshRecoveryProjection(DropsPlatform.Twitch, now);
     }
 
     public bool RetrySoopNow()
@@ -520,8 +631,110 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             LastSuccessText(_lastSoopSuccessfulAt, now).Replace("最后成功：", "", StringComparison.Ordinal),
             LastSuccessText(_lastTwitchConnectedAt, now).Replace("最后成功：", "", StringComparison.Ordinal),
             LastSuccessText(_lastYouTubeSuccessfulAt, now).Replace("最后成功：", "", StringComparison.Ordinal),
-            recentError);
+            recentError)
+        {
+            Platforms = Platforms.Select(platform => new DropsPlatformRecoveryDiagnostic(
+                platform.Name, platform.ConnectionState, platform.LastHeartbeatAt,
+                platform.LastProgressAt, platform.LastReconnectAt, platform.NextRetryAt,
+                platform.ConsecutiveFailures, platform.ReconnectCount, platform.WorkerHealth)).ToArray(),
+            RecentEvents = SnapshotRecoveryEvents(),
+            BilibiliStatus = Bilibili.Status,
+            BilibiliLastSuccess = LastSuccessText(_lastBilibiliSuccessfulAt, now)
+                .Replace("最后成功：", "", StringComparison.Ordinal),
+        };
     }
+
+    private IReadOnlyList<DropsRecoveryEvent> SnapshotRecoveryEvents()
+    {
+        lock (_recoveryEventsSync) return RecoveryEvents.ToArray();
+    }
+
+    private void RefreshRecoveryProjection(DropsPlatform platform, DateTimeOffset now)
+    {
+        var vm = For(platform);
+        var state = platform switch
+        {
+            DropsPlatform.Soop when _soopNextRetryAt.HasValue => DropsConnectionState.WaitingRetry,
+            DropsPlatform.Soop when vm.WorkerLifecycle == WorkerLifecycle.Crashed => DropsConnectionState.Failed,
+            DropsPlatform.Soop when vm.WorkerLifecycle == WorkerLifecycle.Starting => DropsConnectionState.Connecting,
+            DropsPlatform.Soop when vm.WorkerLifecycle == WorkerLifecycle.Stopping => DropsConnectionState.Stopped,
+            DropsPlatform.Soop when _soopRetryBlocked => DropsConnectionState.Failed,
+            DropsPlatform.Soop when vm.Running => DropsConnectionState.Connected,
+            DropsPlatform.Soop when _soopConnectionIntent => DropsConnectionState.Recovering,
+            DropsPlatform.Twitch when _twitchNextRetryAt.HasValue => DropsConnectionState.WaitingRetry,
+            DropsPlatform.Twitch when _twitchConnectionStage is TwitchConnectionStage.AuthenticationExpired or
+                TwitchConnectionStage.NetworkFailed or TwitchConnectionStage.ProxyUnavailable or
+                TwitchConnectionStage.SslCertificateError or TwitchConnectionStage.SslRuntimeError or
+                TwitchConnectionStage.WorkerError => DropsConnectionState.Failed,
+            DropsPlatform.Twitch when _twitchConnectionStage == TwitchConnectionStage.RetryWaiting => DropsConnectionState.WaitingRetry,
+            DropsPlatform.Twitch when _twitchConnectionStage == TwitchConnectionStage.Reconnecting => DropsConnectionState.Recovering,
+            DropsPlatform.Twitch when _twitchConnectionStage == TwitchConnectionStage.Slow => DropsConnectionState.Degraded,
+            DropsPlatform.Twitch when _twitchConnectionStage is TwitchConnectionStage.WorkerStarting or
+                TwitchConnectionStage.Connecting or TwitchConnectionStage.CheckingSession or
+                TwitchConnectionStage.RestoringSession or TwitchConnectionStage.RequestingAuthorization or
+                TwitchConnectionStage.LoadingCampaigns or TwitchConnectionStage.LoadingChannels or
+                TwitchConnectionStage.ConnectingRealtime => DropsConnectionState.Connecting,
+            DropsPlatform.Twitch when _twitchConnectionStage == TwitchConnectionStage.Stopped => DropsConnectionState.Stopped,
+            DropsPlatform.Twitch when _twitchConnectionStage is TwitchConnectionStage.Connected or
+                TwitchConnectionStage.Running or TwitchConnectionStage.LoginSucceeded => DropsConnectionState.Connected,
+            DropsPlatform.Twitch when _twitchConnectionIntent => DropsConnectionState.Connecting,
+            DropsPlatform.YouTube when vm.Running => DropsConnectionState.Connected,
+            DropsPlatform.YouTube when vm.WorkerLifecycle == WorkerLifecycle.Crashed => DropsConnectionState.Failed,
+            DropsPlatform.YouTube when vm.WorkerLifecycle == WorkerLifecycle.Starting => DropsConnectionState.Connecting,
+            DropsPlatform.YouTube when vm.WorkerLifecycle == WorkerLifecycle.Stopping => DropsConnectionState.Stopped,
+            DropsPlatform.YouTube => DropsConnectionState.Disconnected,
+            DropsPlatform.Bilibili when vm.ConnectionState == DropsConnectionState.Stopped => DropsConnectionState.Stopped,
+            DropsPlatform.Bilibili when vm.ConnectionState is DropsConnectionState.Degraded or
+                DropsConnectionState.WaitingRetry or DropsConnectionState.Recovering or DropsConnectionState.Failed => vm.ConnectionState,
+            DropsPlatform.Bilibili when vm.WorkerLifecycle == WorkerLifecycle.Crashed => DropsConnectionState.Failed,
+            DropsPlatform.Bilibili when vm.WorkerLifecycle == WorkerLifecycle.Starting => DropsConnectionState.Connecting,
+            DropsPlatform.Bilibili when vm.WorkerLifecycle == WorkerLifecycle.Stopping => DropsConnectionState.Stopped,
+            DropsPlatform.Bilibili when vm.Running => DropsConnectionState.Connected,
+            DropsPlatform.Bilibili => DropsConnectionState.Disconnected,
+            _ => DropsConnectionState.Disconnected,
+        };
+        var previous = vm.ConnectionState;
+        vm.ConnectionState = state;
+        vm.NextRetryAt = platform == DropsPlatform.Soop ? _soopNextRetryAt :
+            platform == DropsPlatform.Twitch ? _twitchNextRetryAt : null;
+        if (previous != state && (state is DropsConnectionState.Connected or DropsConnectionState.Failed or
+            DropsConnectionState.WaitingRetry or DropsConnectionState.Recovering))
+            AddRecoveryEvent(platform, StateEventTitle(state), vm.Summary, state);
+    }
+
+    private static string StateEventTitle(DropsConnectionState state) => state switch
+    {
+        DropsConnectionState.Connected => "连接恢复",
+        DropsConnectionState.WaitingRetry => "等待重试",
+        DropsConnectionState.Recovering => "正在恢复连接",
+        DropsConnectionState.Failed => "连接失败",
+        _ => "状态变化",
+    };
+
+
+    private void TouchHeartbeat(DropsPlatform platform, bool progress = false)
+    {
+        var now = DateTimeOffset.Now;
+        var vm = For(platform);
+        vm.LastHeartbeatAt = now;
+        if (progress) vm.LastProgressAt = now;
+        RefreshRecoveryProjection(platform, now);
+    }
+
+    private void AddRecoveryEvent(DropsPlatform platform, string title, string detail,
+        DropsConnectionState state)
+    {
+        lock (_recoveryEventsSync)
+        {
+            RecoveryEvents.Insert(0, new DropsRecoveryEvent(DateTimeOffset.Now, platform, title,
+                SensitiveDataRedactor.Redact(detail), state));
+            while (RecoveryEvents.Count > RecoveryEventLimit) RecoveryEvents.RemoveAt(RecoveryEvents.Count - 1);
+        }
+        DropsRecoveryLog.Write(platform, title, detail, state);
+    }
+
+    internal void AddRecoveryEventForSelfTest(DropsPlatform platform, string title, string detail,
+        DropsConnectionState state) => Dispatch(() => AddRecoveryEvent(platform, title, detail, state));
 
     private static string LastSuccessText(DateTimeOffset? timestamp, DateTimeOffset now)
     {
@@ -549,6 +762,118 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             _soopRefreshPending = false;
             CancelSoopRetry();
         }
+    }
+
+    public void BeginBilibiliStart(bool automatic)
+    {
+        _bilibiliUserStopped = false;
+        _bilibiliRecoveryIntent = true;
+        _bilibiliRecoveryAttempt = 0;
+        Bilibili.ConnectionState = DropsConnectionState.Connecting;
+        Bilibili.Status = automatic ? "正在恢复哔哩哔哩…" : "正在启动哔哩哔哩…";
+        Bilibili.Summary = "正在验证账号并建立观看 Session";
+        CancelBilibiliRecovery();
+    }
+
+    public void StopBilibiliByUser()
+    {
+        _bilibiliUserStopped = true;
+        _bilibiliRecoveryIntent = false;
+        CancelBilibiliRecovery();
+        Bilibili.Running = false;
+        Bilibili.ConnectionState = DropsConnectionState.Stopped;
+        Bilibili.Status = "已停止";
+        Bilibili.Summary = "哔哩哔哩 Drops 已停止，登录凭据和配置已保留";
+    }
+
+    private bool HasBilibiliRecoveryIntent() =>
+        _bilibiliRecoveryIntent && !_bilibiliUserStopped && !_bilibiliApplicationStopping;
+
+    private void ScheduleBilibiliRecovery()
+    {
+        if (!HasBilibiliRecoveryIntent()) return;
+        lock (_bilibiliRecoverySync)
+        {
+            if (_bilibiliRecoveryTask is { IsCompleted: false } &&
+                _bilibiliRecoveryCts is { IsCancellationRequested: false }) return;
+            _bilibiliRecoveryCts = new CancellationTokenSource();
+            _bilibiliRecoveryTask = RunBilibiliRecoveryAsync(_bilibiliRecoveryCts);
+        }
+    }
+
+    private async Task RunBilibiliRecoveryAsync(CancellationTokenSource owner)
+    {
+        var token = owner.Token;
+        try
+        {
+            while (HasBilibiliRecoveryIntent())
+            {
+                Dispatch(() =>
+                {
+                    Bilibili.ConnectionState = DropsConnectionState.WaitingRetry;
+                    Bilibili.Status = "哔哩哔哩 Worker 连接中断";
+                    Bilibili.Summary = "Worker 将在 60 秒后自动恢复，已保留房间、任务和 Session 设置";
+                });
+                await Task.Delay(_bilibiliRecoveryDelay, token).ConfigureAwait(false);
+                if (!HasBilibiliRecoveryIntent()) break;
+                Dispatch(() =>
+                {
+                    Bilibili.ConnectionState = DropsConnectionState.Recovering;
+                    Bilibili.Status = "正在恢复哔哩哔哩 Worker…";
+                    Bilibili.Summary = "正在重新建立 Worker 并恢复 Drops";
+                });
+                try
+                {
+                    var attempt = Interlocked.Increment(ref _bilibiliRecoveryAttempt);
+                    await _host.RestartAsync(DropsPlatform.Bilibili, token).ConfigureAwait(false);
+                    var state = await _host.RequestAsync(DropsPlatform.Bilibili, "start",
+                        new { automatic = true, retryAttempt = attempt }, token).ConfigureAwait(false);
+                    Dispatch(() =>
+                    {
+                        ApplyState(DropsPlatform.Bilibili, state);
+                        Bilibili.ConnectionState = DropsConnectionState.Connected;
+                        Bilibili.Status = "哔哩哔哩已恢复";
+                        Bilibili.Summary = "Worker、直播间和观看 Session 已恢复";
+                        Bilibili.LastReconnectAt = DateTimeOffset.Now;
+                        Bilibili.ReconnectCount++;
+                        _bilibiliRecoveryIntent = true;
+                        AddRecoveryEvent(DropsPlatform.Bilibili, "Worker 已恢复",
+                            "哔哩哔哩 Worker 已重新启动，Drops 配置已恢复。", DropsConnectionState.Connected);
+                    });
+                    break;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+                catch (Exception ex)
+                {
+                    Dispatch(() =>
+                    {
+                        Bilibili.ConsecutiveFailures++;
+                        Bilibili.ConnectionState = DropsConnectionState.WaitingRetry;
+                        Bilibili.Status = "哔哩哔哩恢复失败";
+                        Bilibili.Summary = "已降低重试频率，后台会继续等待恢复";
+                        RecordRecentNetworkError(SensitiveDataRedactor.Redact(ex.Message));
+                    });
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            lock (_bilibiliRecoverySync)
+            {
+                if (ReferenceEquals(_bilibiliRecoveryCts, owner))
+                {
+                    _bilibiliRecoveryCts = null;
+                    _bilibiliRecoveryTask = null;
+                }
+            }
+            owner.Dispose();
+        }
+    }
+
+    private void CancelBilibiliRecovery()
+    {
+        lock (_bilibiliRecoverySync) _bilibiliRecoveryCts?.Cancel();
     }
 
     public void BeginSoopStart(string uid, bool automatic)
@@ -618,6 +943,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
                 break;
             default:
                 _soopRetryBlocked = false;
+                Soop.ConsecutiveFailures++;
                 _soopRefreshPending |= refreshPending;
                 RecordRecentNetworkError(FriendlySoopFailure(kind, message));
                 Soop.Running = false;
@@ -834,6 +1160,12 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         _soopRetryBlocked = false;
         _soopRefreshPending = false;
         Soop.Running = true;
+        Soop.ConsecutiveFailures = 0;
+        if (hadRetries)
+        {
+            Soop.LastReconnectAt = DateTimeOffset.Now;
+            Soop.ReconnectCount++;
+        }
         CompleteSoopRefresh();
         Soop.Status = "SOOP 网络连接已恢复";
         Soop.Summary = "账号和掉宝频道已重新加载";
@@ -1068,6 +1400,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         _twitchLastFailureKind = kind;
         _twitchLastError = message;
         _twitchRetryBlocked = !retryable;
+        Twitch.ConsecutiveFailures++;
         if (retryable) RecordRecentNetworkError(message);
         Raise(nameof(TwitchLastConnectionFailureKind));
         Raise(nameof(TwitchLastError));
@@ -1203,7 +1536,9 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         vm.Status = "后台组件异常";
         vm.Summary = platform == DropsPlatform.YouTube
             ? "Python SSL 组件无法加载，无法访问 YouTube。请重新安装 CloudLight Blizzard。"
-            : "Python SSL 组件无法加载，SOOP 后台无法建立 HTTPS 连接。请重新安装 CloudLight Blizzard。";
+            : platform == DropsPlatform.Bilibili
+                ? "Python SSL 组件无法加载，无法访问哔哩哔哩。请重新安装 CloudLight Blizzard。"
+                : "Python SSL 组件无法加载，SOOP 后台无法建立 HTTPS 连接。请重新安装 CloudLight Blizzard。";
     }
 
     private void SetTwitchAuthState(string state, bool clearAuthorization = true)
@@ -1223,9 +1558,10 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
     private void SetTwitchStage(TwitchConnectionStage stage, string status, string summary,
         bool monitor = false)
     {
-        _twitchStageMonitorCts?.Cancel();
-        _twitchStageMonitorCts?.Dispose();
+        var previousState = Twitch.ConnectionState;
+        var previousMonitor = _twitchStageMonitorCts;
         _twitchStageMonitorCts = null;
+        previousMonitor?.Cancel();
         _twitchConnectionStage = stage;
         _twitchStageStartedAt = DateTimeOffset.Now;
         var revision = ++_twitchStageRevision;
@@ -1247,6 +1583,12 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             _lastTwitchConnectedAt = DateTimeOffset.Now;
             RefreshTemporalStatus(DateTimeOffset.Now);
             ClearTwitchFailure();
+            Twitch.ConsecutiveFailures = 0;
+            if (previousState is DropsConnectionState.WaitingRetry or DropsConnectionState.Recovering)
+            {
+                Twitch.LastReconnectAt = DateTimeOffset.Now;
+                Twitch.ReconnectCount++;
+            }
             Raise(nameof(LastTwitchConnectedAt));
             CancelTwitchRetry();
             if (wasRetrying)
@@ -1266,13 +1608,16 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
 
         if (monitor && CanRetryTwitchConnection())
         {
-            _twitchStageMonitorCts = new CancellationTokenSource();
-            _ = MonitorTwitchStageAsync(revision, _twitchStageMonitorCts.Token);
+            var monitorSource = new CancellationTokenSource();
+            _twitchStageMonitorCts = monitorSource;
+            _ = MonitorTwitchStageAsync(revision, monitorSource);
         }
+        RefreshRecoveryProjection(DropsPlatform.Twitch, DateTimeOffset.Now);
     }
 
-    private async Task MonitorTwitchStageAsync(long revision, CancellationToken token)
+    private async Task MonitorTwitchStageAsync(long revision, CancellationTokenSource owner)
     {
+        var token = owner.Token;
         try
         {
             await Task.Delay(_twitchSlowThreshold, token).ConfigureAwait(false);
@@ -1303,6 +1648,11 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             });
         }
         catch (OperationCanceledException) { }
+        finally
+        {
+            if (ReferenceEquals(_twitchStageMonitorCts, owner)) _twitchStageMonitorCts = null;
+            owner.Dispose();
+        }
     }
 
     private bool CanRetryTwitchConnection()
@@ -1446,9 +1796,9 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
 
     private void CancelTwitchRetry()
     {
-        _twitchStageMonitorCts?.Cancel();
-        _twitchStageMonitorCts?.Dispose();
+        var monitor = _twitchStageMonitorCts;
         _twitchStageMonitorCts = null;
+        monitor?.Cancel();
         lock (_twitchRetrySync) _twitchRetryCts?.Cancel();
         Dispatch(() => SetTwitchRetryDeadline(null));
     }
@@ -1493,6 +1843,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             case DropsPlatform.Soop: ApplySoop(state, vm); break;
             case DropsPlatform.YouTube: ApplyYouTube(state, vm); break;
             case DropsPlatform.Twitch: ApplyTwitch(state, vm); break;
+            case DropsPlatform.Bilibili: BilibiliDetails.ApplyState(state); break;
         }
         if (state.TryGetProperty("runtime", out var runtime) && runtime.ValueKind == JsonValueKind.Object &&
             !Bool(runtime, "available", true))
@@ -1911,6 +2262,53 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         TwitchQuickStart.RefreshSummary();
     }
 
+    private void UpdateBilibiliQuickStart()
+    {
+        var details = BilibiliDetails;
+        var qrInProgress = details.QrState is "waiting_scan" or "scanned_pending";
+        var loginText = details.LoggedIn
+            ? $"✓ 已完成 · 已登录：{(string.IsNullOrWhiteSpace(details.UserName) ? $"UID {details.Uid}" : details.UserName)}"
+            : qrInProgress ? $"● 正在进行 · {details.QrStateText}" : "○ 未完成 · 尚未登录";
+        BilibiliQuickStart.Steps[0].Update(
+            details.LoggedIn ? "complete" : qrInProgress ? "progress" : "incomplete",
+            loginText,
+            details.LoggedIn,
+            details.LoggedIn ? "" : "扫码登录");
+
+        var totalRooms = details.Rooms.Count;
+        var enabledRooms = details.Rooms.Count(room => room.Enabled);
+        var roomText = enabledRooms > 0
+            ? $"✓ 已完成 · 已添加 {enabledRooms} 个直播间"
+            : totalRooms > 0
+                ? $"○ 未完成 · 已添加 {totalRooms} 个直播间，但尚未启用"
+                : "○ 未完成 · 尚未添加直播间";
+        BilibiliQuickStart.Steps[1].Update(
+            enabledRooms > 0 ? "complete" : "incomplete",
+            roomText,
+            enabledRooms > 0,
+            enabledRooms > 0 ? "" : totalRooms > 0 ? "启用直播间" : "添加直播间");
+
+        var validMode = details.WatchMode is "standard" or "multi" &&
+                        details.SessionsPerRoom is >= 1 and <= 128;
+        var modeText = details.WatchMode == "multi"
+            ? $"多 Session · 每房间 {details.SessionsPerRoom} Session"
+            : "标准模式 · 每房间 1 Session";
+        BilibiliQuickStart.Steps[2].Update(
+            validMode && !details.SettingsDirty ? "complete" : "progress",
+            !validMode ? "○ 未完成 · 观看方式配置无效" : details.SettingsDirty ? $"● 待保存 · {modeText}" : $"✓ 已完成 · {modeText}",
+            validMode && !details.SettingsDirty,
+            validMode && !details.SettingsDirty ? "" : "保存设置");
+
+        var running = Bilibili.Running;
+        var sessionText = $"{details.ActiveSessions} / {details.ConfiguredSessions} Session 活动";
+        BilibiliQuickStart.Steps[3].Update(
+            running ? "progress" : "incomplete",
+            running ? $"● 正在运行 · {sessionText}" : "○ 未开始 · 当前未运行",
+            running,
+            running ? "" : "开始掉宝");
+        BilibiliQuickStart.RefreshSummary();
+    }
+
     private void RebuildTwitchCampaigns()
     {
         Tasks.Clear();
@@ -1985,13 +2383,33 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
     private void OnSnapshotChanged(object? sender, WorkerSnapshot snapshot) => Dispatch(() =>
     {
         var vm = For(snapshot.Platform);
+        var previousState = vm.ConnectionState;
+        vm.WorkerLifecycle = snapshot.Lifecycle;
+        vm.WorkerHealth = snapshot.Lifecycle switch
+        {
+            WorkerLifecycle.Running => "正常",
+            WorkerLifecycle.Starting => "启动中",
+            WorkerLifecycle.Stopping => "停止中",
+            WorkerLifecycle.Crashed => "异常",
+            _ => "未运行",
+        };
+        TouchHeartbeat(snapshot.Platform);
         if (snapshot.Lifecycle == WorkerLifecycle.Crashed)
         {
-            vm.Status = snapshot.Platform == DropsPlatform.Twitch ? "Twitch 连接中断" : "运行异常";
+            vm.Status = snapshot.Platform == DropsPlatform.Twitch ? "Twitch 连接中断" :
+                snapshot.Platform == DropsPlatform.Bilibili ? "哔哩哔哩 Worker 连接中断" : "运行异常";
             vm.Running = false;
             if (snapshot.Platform == DropsPlatform.Twitch &&
                 _twitchLastFailureKind != TwitchConnectionFailureKind.SslRuntime)
                 SetTwitchTemporaryNetworkFailure("Twitch 后台服务意外退出。");
+            if (snapshot.Platform == DropsPlatform.Bilibili && HasBilibiliRecoveryIntent())
+            {
+                vm.ConnectionState = DropsConnectionState.WaitingRetry;
+                vm.Summary = "Worker 异常退出，后台将自动恢复并重新验证账号";
+                AddRecoveryEvent(DropsPlatform.Bilibili, "Worker 异常退出",
+                    snapshot.LastError ?? "后台服务意外退出，正在等待恢复。", DropsConnectionState.WaitingRetry);
+                ScheduleBilibiliRecovery();
+            }
         }
         else if (snapshot.Lifecycle == WorkerLifecycle.Stopped)
         {
@@ -2000,10 +2418,23 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
                 !_twitchUserStopped && !_twitchUserLoggedOut && _twitchConnectionIntent)
                 ScheduleTwitchRetry(showWaiting: true);
         }
+        RefreshRecoveryProjection(snapshot.Platform, DateTimeOffset.Now);
+        if (previousState is DropsConnectionState.WaitingRetry or DropsConnectionState.Recovering &&
+            vm.ConnectionState == DropsConnectionState.Connected)
+        {
+            vm.LastReconnectAt = DateTimeOffset.Now;
+            vm.ReconnectCount++;
+        }
     });
 
     private void OnEventReceived(object? sender, WorkerEvent message) => Dispatch(() =>
     {
+        var progressEvent = message.Name is "progress" or "watch_time" or "account_status" or
+            "current_channel" or "reward" or "games";
+        TouchHeartbeat(message.Platform, progressEvent);
+        if (message.Name is "connection_recovered" or "reconnected" or "recovery_succeeded")
+            AddRecoveryEvent(message.Platform, "连接恢复", Text(message.Payload, "message", "连接已恢复"),
+                DropsConnectionState.Connected);
         if (message.Platform == DropsPlatform.Soop && message.Name == "account_status")
         {
             AddSoopProgressRows(message.Payload, replaceAccount: true);
@@ -2025,6 +2456,32 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             if (message.Payload.TryGetProperty("summary", out var summary) && !string.IsNullOrWhiteSpace(summary.GetString()))
                 vm.Summary = summary.GetString()!;
             if (message.Payload.TryGetProperty("running", out var running)) vm.Running = running.GetBoolean();
+            if (message.Platform == DropsPlatform.Bilibili &&
+                message.Payload.TryGetProperty("connectionState", out var connectionState))
+                vm.ConnectionState = ParseConnectionState(connectionState.GetString());
+        }
+        if (message.Platform == DropsPlatform.Bilibili)
+        {
+            BilibiliDetails.HandleEvent(message.Name, message.Payload);
+            if (message.Name is "status" or "session")
+            {
+                var bilibili = Bilibili;
+                if (message.Payload.TryGetProperty("status", out var bilibiliStatus))
+                    bilibili.Status = bilibiliStatus.GetString() ?? bilibili.Status;
+                if (message.Payload.TryGetProperty("summary", out var bilibiliSummary) &&
+                    !string.IsNullOrWhiteSpace(bilibiliSummary.GetString()))
+                    bilibili.Summary = bilibiliSummary.GetString()!;
+                if (message.Payload.TryGetProperty("running", out var bilibiliRunning) &&
+                    bilibiliRunning.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    bilibili.Running = bilibiliRunning.GetBoolean();
+                if (message.Payload.TryGetProperty("connectionState", out var bilibiliConnection))
+                    bilibili.ConnectionState = ParseConnectionState(bilibiliConnection.GetString());
+            }
+            if (message.Name is "progress" or "task" or "reward")
+            {
+                _lastBilibiliSuccessfulAt = DateTimeOffset.Now;
+                RefreshTemporalStatus(DateTimeOffset.Now);
+            }
         }
         if (message.Platform == DropsPlatform.Twitch && message.Name == "status" &&
             message.Payload.TryGetProperty("running", out var twitchRunning))
@@ -2123,11 +2580,24 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             YouTube.Status = "正在观看";
             YouTube.Summary = $"{_youtubeCurrentLabel} · 已观看 {FormatSeconds(Number(message.Payload, "seconds"))}";
         }
+        RefreshRecoveryProjection(message.Platform, DateTimeOffset.Now);
     });
 
     private DropsPlatformViewModel For(DropsPlatform platform) => platform switch
     {
-        DropsPlatform.Soop => Soop, DropsPlatform.YouTube => YouTube, _ => Twitch,
+        DropsPlatform.Soop => Soop, DropsPlatform.YouTube => YouTube, DropsPlatform.Bilibili => Bilibili, _ => Twitch,
+    };
+
+    private static DropsConnectionState ParseConnectionState(string? value) => value switch
+    {
+        "Connected" => DropsConnectionState.Connected,
+        "Connecting" => DropsConnectionState.Connecting,
+        "Degraded" => DropsConnectionState.Degraded,
+        "WaitingRetry" => DropsConnectionState.WaitingRetry,
+        "Recovering" => DropsConnectionState.Recovering,
+        "Failed" => DropsConnectionState.Failed,
+        "Stopped" => DropsConnectionState.Stopped,
+        _ => DropsConnectionState.Disconnected,
     };
 
     private static string Text(JsonElement owner, string name, string fallback = "")
@@ -2145,12 +2615,29 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         var dispatcher = Application.Current?.Dispatcher;
         // Headless self-tests run before WPF starts its dispatcher loop, so
         // queuing here would leave recovery state unapplied.
-        if (dispatcher == null || App.IsHeadlessSelfTest || dispatcher.CheckAccess()) action();
-        else dispatcher.BeginInvoke(action);
+        if (dispatcher == null || App.IsHeadlessSelfTest)
+        {
+            action();
+            return;
+        }
+        try
+        {
+            if (dispatcher.CheckAccess()) action();
+            else if (!dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+                dispatcher.BeginInvoke(action);
+        }
+        catch (InvalidOperationException)
+        {
+            // App shutdown can race with a worker event. There is no UI state
+            // left to update, and this must not fault the worker task.
+        }
     }
 
     public void Dispose()
     {
+        _bilibiliApplicationStopping = true;
+        _bilibiliRecoveryIntent = false;
+        CancelBilibiliRecovery();
         _soopApplicationStopping = true;
         _soopConnectionIntent = false;
         CancelSoopRetry();

@@ -23,6 +23,22 @@ public sealed class AppSettings
     public string CloudServiceBaseUrl { get; set; } = CloudServiceConfiguration.DefaultBaseUrl;
     public bool AutoStartSoop { get; set; }
     public bool AutoStartTwitch { get; set; }
+    public bool BilibiliEnabled { get; set; }
+    public bool BilibiliUseProxy { get; set; }
+    public bool AutoStartBilibili { get; set; }
+    public bool AutoResumeBilibiliDrops { get; set; }
+    public string BilibiliUserName { get; set; } = "";
+    public long BilibiliUid { get; set; }
+    /// <summary>CurrentUser DPAPI blob; this is never a plaintext Cookie.</summary>
+    public string BilibiliCredentialBlob { get; set; } = "";
+    public List<long> BilibiliRoomIds { get; set; } = new();
+    public List<string> BilibiliTaskIds { get; set; } = new();
+    public string BilibiliWatchMode { get; set; } = "standard";
+    public int BilibiliSessionsPerRoom { get; set; } = 1;
+    public int BilibiliReconnectDelaySeconds { get; set; } = 8;
+    public int BilibiliTaskIntervalSeconds { get; set; } = 30;
+    public bool BilibiliAutoClaim { get; set; }
+    public bool BilibiliTaskNotifications { get; set; } = true;
     public double WindowWidth { get; set; }
     public double WindowHeight { get; set; }
     public bool WindowMaximized { get; set; }
@@ -34,6 +50,18 @@ public sealed class AppSettings
     public bool Step4ReminderIgnored { get; set; }
     public bool MigrationCompleted { get; set; }
     public string? SkippedUpdateVersion { get; set; }
+    public DateTimeOffset? RemindAfter { get; set; }
+    public UpdateChannel UpdateChannel { get; set; } = UpdateChannel.Stable;
+    public DateTimeOffset? LastUpdateCheckAt { get; set; }
+    public string? LastUpdateFailure { get; set; }
+    public string? LastSuccessfulUpdateFrom { get; set; }
+    public string? LastSuccessfulUpdateTo { get; set; }
+    public DateTimeOffset? LastSuccessfulUpdateAt { get; set; }
+    public bool EnableWindowsNotifications { get; set; } = true;
+    public bool NotifyRegionSwitch { get; set; } = true;
+    public bool NotifyDrops { get; set; } = true;
+    public bool NotifyUpdates { get; set; } = true;
+    public bool NotifyAnnouncements { get; set; } = true;
     public string LastMainSection { get; set; } = "accounts";
     public Dictionary<string, AccountPreference> AccountPreferences { get; set; } = new();
 
@@ -89,11 +117,20 @@ public sealed class AppSettings
         s.AccountPreferences ??= new();
         s.ProxyUrl ??= "";
         s.CloudServiceBaseUrl = CloudServiceConfiguration.NormalizeBaseUrl(s.CloudServiceBaseUrl);
+        s.LastMainSection = NormalizeMainSection(s.LastMainSection);
 
         // 重写时会丢弃旧版本不再识别的字段。
         if (rewrite) s.SaveTo(path);
         return s;
     }
+
+    internal static string NormalizeMainSection(string? section) => section switch
+    {
+        "accounts" or "region" or "stats" or "drops" or "snapshots" or "diagnostics" or "settings" or "about" => section,
+        // "overview" was removed in 2.1.0; old settings must open a real page.
+        "overview" => "accounts",
+        _ => "accounts",
+    };
 
     public void Save()
     {

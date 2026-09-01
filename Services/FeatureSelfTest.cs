@@ -1,12 +1,17 @@
 ﻿using System.IO;
 using System.Net;
+using System.IO.Compression;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Windows;
 using CloudLightBlizzard.Models;
 using CloudLightBlizzard.Services.Drops;
+using CloudLightBlizzard.Services.Diagnostics;
+using CloudLightBlizzard.Services.Notifications;
 using CloudLightBlizzard.Services.OverwatchRegion;
 using CloudLightBlizzard.ViewModels;
 using GameRegion = CloudLightBlizzard.Services.OverwatchRegion.OverwatchRegion;
@@ -76,6 +81,7 @@ public static class FeatureSelfTest
             RunAccountSwitchOrderTest(report).GetAwaiter().GetResult();
             RunAccountPreferenceTest(workspace, report);
             RunAppPathsMigrationTest(workspace, report);
+            RunProductizationTests(workspace, report).GetAwaiter().GetResult();
             report.AppendLine("OVERALL: PASS");
         }
         catch (Exception ex)
@@ -331,6 +337,16 @@ public static class FeatureSelfTest
             Assert(vm.SoopRetryStatusVisibility == System.Windows.Visibility.Collapsed,
                 "SOOP success hides the retry countdown");
         }
+        using (var vm = new DropsViewModel(host))
+        {
+            for (var i = 0; i < 100; i++)
+                vm.AddRecoveryEventForSelfTest(DropsPlatform.Twitch, "压力事件", $"event-{i}",
+                    DropsConnectionState.WaitingRetry);
+            Assert(vm.RecoveryEvents.Count == DropsViewModel.RecoveryEventLimit &&
+                   vm.RecoveryEvents[0].Detail == "event-99" &&
+                   vm.CreateDiagnosticSnapshot().RecentEvents.Count == DropsViewModel.RecoveryEventLimit,
+                "Drops recovery event history stays bounded at the configured limit under repeated events");
+        }
         report.AppendLine("SOOP network recovery / quick-start refresh state: PASS");
     }
 
@@ -399,6 +415,8 @@ public static class FeatureSelfTest
         Assert(!UpdateService.IsNewerVersion("1.0.0", "v1.0.0"), "1.0.0 == v1.0.0");
         Assert(UpdateService.NormalizeVersion("v1.0.1") == "1.0.1", "leading v is normalized");
         Assert(UpdateService.NormalizeVersion("v1.0.1-rc.1") is null, "prerelease tag is not a stable version");
+        Assert(UpdateService.NormalizeReleaseVersion("v1.0.1-rc.1") == "1.0.1-rc.1",
+            "beta release version keeps its prerelease identifier");
 
         HttpRequestMessage? capturedRequest = null;
         var updateCalls = 0;
@@ -410,11 +428,12 @@ public static class FeatureSelfTest
               "notes": "修复与改进",
               "htmlUrl": "https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/tag/v1.0.1",
               "publishedAt": "2026-08-14T08:00:00Z",
-              "assets": [
+                  "assets": [
                 {
                   "name": "CloudLight-Blizzard-1.0.1-win-x64-Setup.exe",
                   "downloadUrl": "https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/download/v1.0.1/CloudLight-Blizzard-1.0.1-win-x64-Setup.exe",
-                  "size": 123456
+                  "size": 123456,
+                  "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
                 }
               ]
             }
@@ -436,6 +455,8 @@ public static class FeatureSelfTest
                 "release notes and publish time are retained");
             Assert(result.InstallerDownloadUrl?.EndsWith("Setup.exe", StringComparison.Ordinal) == true,
                 "conventional installer asset is parsed without downloading");
+            Assert(UpdateService.IsValidSha256Digest(result.InstallerDigest),
+                "Worker installer digest is parsed in strict sha256 format");
             Assert(capturedRequest?.RequestUri?.AbsoluteUri == UpdateService.LatestReleaseApiUrl,
                 "only the fixed Worker update endpoint is requested");
             Assert(capturedRequest?.Headers.UserAgent.ToString().Contains("CloudLight-Blizzard", StringComparison.Ordinal) == true &&
@@ -444,6 +465,41 @@ public static class FeatureSelfTest
             var cached = await service.CheckAsync();
             Assert(cached.LatestVersion == "1.0.1" && updateCalls == 1,
                 "successful update result is reused without another HTTP request");
+        }
+
+        HttpRequestMessage? betaRequest = null;
+        var betaJson = """
+            {
+              "version": "1.0.2-beta.1",
+              "tag": "v1.0.2-beta.1",
+              "name": "CloudLight Blizzard 1.0.2 Beta 1",
+              "prerelease": true,
+              "htmlUrl": "https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/tag/v1.0.2-beta.1",
+              "assets": [
+                {
+                  "name": "CloudLight-Blizzard-1.0.2-beta.1-win-x64-Setup.exe",
+                  "downloadUrl": "https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/download/v1.0.2-beta.1/CloudLight-Blizzard-1.0.2-beta.1-win-x64-Setup.exe",
+                  "size": 456,
+                  "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                }
+              ]
+            }
+            """;
+        using (var client = new HttpClient(new StubHttpHandler(request =>
+               {
+                   betaRequest = request;
+                   return JsonResponse(betaJson);
+               })))
+        using (var service = new UpdateService(client, "1.0.0"))
+        {
+            var beta = await service.CheckAsync(UpdateChannel.Beta);
+            Assert(beta.Status == UpdateCheckResultStatus.Success && beta.HasUpdate &&
+                   beta.LatestVersion == "1.0.2-beta.1" &&
+                   beta.InstallerName == "CloudLight-Blizzard-1.0.2-beta.1-win-x64-Setup.exe" &&
+                   UpdateService.IsValidSha256Digest(beta.InstallerDigest),
+                "beta channel accepts prerelease releases and selects the matching installer");
+            Assert(betaRequest?.RequestUri?.Query == "?channel=beta",
+                "beta update checks pass channel=beta to the Worker");
         }
 
         var invalidJson = releaseJson.Replace("\"version\": \"1.0.1\"", "\"version\": \"preview\"")
@@ -466,6 +522,7 @@ public static class FeatureSelfTest
         var installerBytes = new byte[32 * 1024];
         installerBytes[0] = (byte)'M';
         installerBytes[1] = (byte)'Z';
+        var installerDigest = "sha256:" + Convert.ToHexString(SHA256.HashData(installerBytes));
         var routedUris = new List<Uri?>();
         var downloadSettings = new AppSettings
         {
@@ -495,9 +552,12 @@ public static class FeatureSelfTest
                 LatestVersion = "2.0.8",
                 HasUpdate = true,
                 ReleaseUrl = "https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/tag/v2.0.8",
-                InstallerDownloadUrl =
+                 InstallerDownloadUrl =
                     "https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/download/v2.0.8/CloudLight-Blizzard-2.0.8-win-x64-Setup.exe",
-                InstallerSize = installerBytes.Length,
+                 InstallerSize = installerBytes.Length,
+                 InstallerDigest = installerDigest,
+                 InstallerName = "CloudLight-Blizzard-2.0.8-win-x64-Setup.exe",
+                 Tag = "v2.0.8",
             };
             var downloaded = await downloader.DownloadInstallerAsync(downloadResult, progress);
             Assert(File.Exists(downloaded) && File.ReadAllBytes(downloaded).AsSpan().SequenceEqual(installerBytes),
@@ -515,6 +575,9 @@ public static class FeatureSelfTest
                     "installer file handles are released before launch");
 
             var lifecycle = new List<string>();
+            var launchCts = new CancellationTokenSource();
+            var launchToken = launchCts.Token;
+            var tokenUsableAtLaunch = false;
             var launchCoordinator = new UpdateInstallerLaunchCoordinator(
                 new DelegateInstallerLauncher(path =>
                 {
@@ -525,29 +588,29 @@ public static class FeatureSelfTest
             lifecycle.Add("download complete");
             Assert(launchCoordinator.TryLaunchAndRequestShutdown(
                     downloaded,
-                    () => lifecycle.Add("installer started"),
+                    () =>
+                    {
+                        launchToken.ThrowIfCancellationRequested();
+                        tokenUsableAtLaunch = true;
+                        lifecycle.Add("installer started");
+                    },
                     () => lifecycle.Add("shutdown"),
                     out _),
                 "successful installer launch requests shutdown");
             Assert(lifecycle.SequenceEqual(new[]
                     { "download complete", "Process.Start", "installer started", "shutdown" }),
                 "shutdown is requested only after Process.Start succeeds");
+            Assert(tokenUsableAtLaunch, "installer launch does not require a disposed update CTS");
 
-            var launchCts = new CancellationTokenSource();
-            var launchToken = launchCts.Token;
-            var tokenUsableAtLaunch = false;
-            Assert(launchCoordinator.TryLaunchAndRequestShutdown(
+            var duplicateCallbackCount = 0;
+            Assert(!launchCoordinator.TryLaunchAndRequestShutdown(
                     downloaded,
-                    () =>
-                    {
-                        _ = launchCts.Token;
-                        launchToken.ThrowIfCancellationRequested();
-                        tokenUsableAtLaunch = true;
-                    },
+                    () => duplicateCallbackCount++,
                     () => { },
-                    out _),
-                "installer launch does not require a disposed update CTS");
-            Assert(tokenUsableAtLaunch, "update CTS remains usable through installer launch");
+                    out var alreadyStartedError) &&
+                   alreadyStartedError.Contains("已经启动", StringComparison.Ordinal),
+                "installer launch coordinator rejects a duplicate launch request after the first start");
+            Assert(duplicateCallbackCount == 0, "duplicate installer launch does not invoke callbacks again");
             launchCts.Dispose();
             File.Delete(downloaded);
         }
@@ -648,6 +711,10 @@ public static class FeatureSelfTest
             HasUpdate = true,
             InstallerDownloadUrl =
                 $"https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/download/v{latestVersion}/{installerName}",
+            InstallerSize = 2,
+            InstallerDigest = "sha256:" + Convert.ToHexString(SHA256.HashData(new byte[] { (byte)'M', (byte)'Z' })),
+            InstallerName = installerName,
+            Tag = $"v{latestVersion}",
         };
         var cts = new CancellationTokenSource();
         var token = cts.Token;
@@ -659,7 +726,10 @@ public static class FeatureSelfTest
 
         Assert(disposedInFinally, "cancelled update disposes CTS only after the async operation ends");
         Assert(!File.Exists(expectedInstaller) && !File.Exists(expectedPartial),
-            "cancelled update removes incomplete installer files");
+            "cancelled update never exposes an incomplete installer as final output");
+        Assert(File.Exists(Path.Combine(Path.GetDirectoryName(expectedPartial)!, "update-download.json")),
+            "cancelled update keeps resume metadata");
+        TryDeleteDirectory(Path.GetDirectoryName(expectedPartial)!);
 
         async Task RunDownloadWithOwnedCancellationAsync()
         {
@@ -1563,6 +1633,12 @@ public static class FeatureSelfTest
         Assert(loaded.RegionStoragePath == @"D:\Region Data", "custom region storage persisted");
         Assert(loaded.SkippedUpdateVersion == "1.0.1", "skipped update version persists in settings.json");
         Assert(loaded.PreferenceFor(123456).Region == AccountRegionOverride.China, "account preference persisted");
+        var legacyNavigationPath = Path.Combine(workspace, "legacy-navigation-settings.json");
+        File.WriteAllText(legacyNavigationPath, "{\"LastMainSection\":\"overview\"}");
+        var legacyNavigation = AppSettings.LoadFrom(legacyNavigationPath);
+        Assert(legacyNavigation.LastMainSection == "accounts" &&
+               AppSettings.NormalizeMainSection("not-a-page") == "accounts",
+            "removed overview and unknown saved sections safely fall back to accounts");
         var current = new AccountRow { AccountId = 123456, BattleTag = "CloudLight#1234", IsActive = true, HasProfile = true };
         Assert(MainViewModel.SelectSavedAccounts(new[] { current }).Single() == current, "active saved account remains listed");
         report.AppendLine("TEST 9 settings/account list: PASS");
@@ -1603,6 +1679,676 @@ public static class FeatureSelfTest
         Assert(File.Exists(Path.Combine(externalRegion, "custom.bin")), "custom region store remains in place");
         Assert(File.Exists(Path.Combine(customOld, "region-switch", "sentinel.bin")), "legacy default remains untouched when custom path is set");
         report.AppendLine("TEST 10 app paths migration: PASS (settings/accounts/logs/default move/custom preserved)");
+    }
+
+    private static async Task RunProductizationTests(string workspace, StringBuilder report)
+    {
+        await RunUpdaterResilienceTests(workspace, report);
+        await RunSnapshotAndSwitchPlanTests(workspace, report);
+        await RunDiagnosticsAndNotificationTests(workspace, report);
+    }
+
+    private static async Task RunUpdaterResilienceTests(string workspace, StringBuilder report)
+    {
+        var bytes = new byte[4096];
+        bytes[0] = (byte)'M';
+        bytes[1] = (byte)'Z';
+        for (var i = 2; i < bytes.Length; i++) bytes[i] = (byte)(i % 251);
+
+        var retryHandler = new ScriptedDownloadHandler((call, _) => call < 3
+            ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            : FullDownloadResponse(bytes));
+        var retryStates = new List<UpdaterState>();
+        var retryResult = CreateDownloadResult("2.0.91", bytes);
+        using (var clients = CreateDownloadClients(workspace, retryHandler))
+        {
+            var downloader = new UpdateDownloadService(clients, [
+                TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1)]);
+            downloader.StateChanged += retryStates.Add;
+            var path = await downloader.DownloadInstallerAsync(retryResult);
+            Assert(File.Exists(path) && retryHandler.Calls == 3 && retryStates.Contains(UpdaterState.WaitingRetry),
+                "updater retries temporary HTTP 503 failures and exposes WaitingRetry");
+            Assert(downloader.State == UpdaterState.ReadyToInstall, "updater reaches ReadyToInstall after digest verification");
+            TryDeleteDirectory(Path.GetDirectoryName(path)!);
+        }
+
+        var exhaustedHandler = new ScriptedDownloadHandler((_, _) =>
+            new HttpResponseMessage(HttpStatusCode.BadGateway));
+        var exhaustedResult = CreateDownloadResult("2.0.92", bytes);
+        using (var clients = CreateDownloadClients(workspace, exhaustedHandler))
+        {
+            var downloader = new UpdateDownloadService(clients, [
+                TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1)]);
+            try
+            {
+                await downloader.DownloadInstallerAsync(exhaustedResult);
+                throw new InvalidOperationException("retry exhaustion unexpectedly succeeded");
+            }
+            catch (HttpRequestException) { }
+            Assert(exhaustedHandler.Calls == 4 && downloader.State == UpdaterState.Failed,
+                "updater stops after three retries and reports Failed");
+            TryDeleteDirectory(Path.Combine(Path.GetTempPath(), "CloudLight Blizzard", "updates", "2.0.92"));
+        }
+
+        var notFoundHandler = new ScriptedDownloadHandler((_, _) =>
+            new HttpResponseMessage(HttpStatusCode.NotFound));
+        var notFoundResult = CreateDownloadResult("2.0.93", bytes);
+        using (var clients = CreateDownloadClients(workspace, notFoundHandler))
+        {
+            var downloader = new UpdateDownloadService(clients, [
+                TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1)]);
+            try { await downloader.DownloadInstallerAsync(notFoundResult); throw new InvalidOperationException("404 unexpectedly succeeded"); }
+            catch (HttpRequestException) { }
+            Assert(notFoundHandler.Calls == 1, "updater does not retry a permanent 404");
+            TryDeleteDirectory(Path.Combine(Path.GetTempPath(), "CloudLight Blizzard", "updates", "2.0.93"));
+        }
+
+        await RunRangeResumeCase(workspace, bytes, "2.0.94", changeEtag: false, ignoreRange: false,
+            expectedDescription: "updater resumes a matching partial file with Content-Range and ETag");
+        await RunRangeResumeCase(workspace, bytes, "2.0.95", changeEtag: false, ignoreRange: true,
+            expectedDescription: "updater restarts cleanly when the server ignores Range");
+        await RunRangeResumeCase(workspace, bytes, "2.0.96", changeEtag: true, ignoreRange: false,
+            expectedDescription: "updater restarts cleanly when the ETag changes");
+        await RunRangeResumeCase(workspace, bytes, "2.0.961", changeEtag: false, ignoreRange: false,
+            expectedDescription: "updater restarts cleanly when Last-Modified changes", changeLastModified: true);
+        await RunRangeResumeCase(workspace, bytes, "2.0.962", changeEtag: false, ignoreRange: false,
+            expectedDescription: "updater restarts cleanly after HTTP 416", responseMode: RangeResponseMode.NotSatisfiable);
+        await RunRangeResumeCase(workspace, bytes, "2.0.963", changeEtag: false, ignoreRange: false,
+            expectedDescription: "updater restarts after a wrong Content-Range start", responseMode: RangeResponseMode.WrongStart);
+        await RunRangeResumeCase(workspace, bytes, "2.0.964", changeEtag: false, ignoreRange: false,
+            expectedDescription: "updater restarts after a Content-Length mismatch", responseMode: RangeResponseMode.WrongLength);
+
+        await RunCompletedPartialCase(workspace, bytes);
+        await RunOversizedPartialCase(workspace, bytes);
+        await RunZeroPartialCase(workspace, bytes);
+
+        Assert(UpdateService.IsValidSha256Digest("sha256:" + new string('a', 64)) &&
+               UpdateService.IsValidSha256Digest("SHA256:" + new string('A', 64)) &&
+               !UpdateService.IsValidSha256Digest(null) &&
+               !UpdateService.IsValidSha256Digest("sha256:" + new string('g', 64)) &&
+               !UpdateService.IsValidSha256Digest("sha256:" + new string('a', 63)),
+            "updater accepts uppercase/lowercase valid SHA-256 and rejects missing, malformed, and wrong-length digests");
+
+        var mismatchResult = CreateDownloadResult("2.0.97", bytes);
+        var mismatchRoot = Path.Combine(Path.GetTempPath(), "CloudLight Blizzard", "updates", "2.0.97");
+        TryDeleteDirectory(mismatchRoot);
+        Directory.CreateDirectory(mismatchRoot);
+        var mismatchPartial = Path.Combine(mismatchRoot, mismatchResult.InstallerName! + ".partial");
+        File.WriteAllBytes(mismatchPartial, bytes[..100]);
+        File.WriteAllText(Path.Combine(mismatchRoot, "update-download.json"), JsonSerializer.Serialize(new
+        {
+            Version = mismatchResult.LatestVersion,
+            DownloadUrl = mismatchResult.InstallerDownloadUrl,
+            ExpectedSize = mismatchResult.InstallerSize,
+            Digest = mismatchResult.InstallerDigest,
+            DownloadedBytes = 99,
+            ETag = "\"old\"",
+        }));
+        var mismatchHandler = new ScriptedDownloadHandler((_, _) => FullDownloadResponse(bytes));
+        using (var clients = CreateDownloadClients(workspace, mismatchHandler))
+        {
+            var path = await new UpdateDownloadService(clients).DownloadInstallerAsync(mismatchResult);
+            Assert(mismatchHandler.Ranges.Single() is null && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes),
+                "updater discards partial metadata mismatches instead of appending another asset");
+            TryDeleteDirectory(Path.GetDirectoryName(path)!);
+        }
+
+        var badDigestResult = CreateDownloadResult("2.0.98", bytes, "sha256:" + new string('1', 64));
+        var badDigestHandler = new ScriptedDownloadHandler((_, _) => FullDownloadResponse(bytes));
+        using (var clients = CreateDownloadClients(workspace, badDigestHandler))
+        {
+            var downloader = new UpdateDownloadService(clients);
+            try
+            {
+                await downloader.DownloadInstallerAsync(badDigestResult);
+                throw new InvalidOperationException("digest mismatch unexpectedly succeeded");
+            }
+            catch (InvalidDataException) { }
+            Assert(downloader.State == UpdaterState.Failed, "updater rejects a SHA-256 mismatch");
+            TryDeleteDirectory(Path.Combine(Path.GetTempPath(), "CloudLight Blizzard", "updates", "2.0.98"));
+        }
+
+        report.AppendLine("TEST 11 updater resilience: PASS (retry/exhaustion/404/Range/ignored Range/ETag/metadata mismatch/digest)");
+    }
+
+    private enum RangeResponseMode { Normal, NotSatisfiable, WrongStart, WrongLength }
+
+    private static async Task RunRangeResumeCase(string workspace, byte[] bytes, string version,
+        bool changeEtag, bool ignoreRange, string expectedDescription,
+        bool changeLastModified = false, RangeResponseMode responseMode = RangeResponseMode.Normal)
+    {
+        var result = CreateDownloadResult(version, bytes);
+        var root = Path.Combine(Path.GetTempPath(), "CloudLight Blizzard", "updates", version);
+        TryDeleteDirectory(root);
+        Directory.CreateDirectory(root);
+        var prefixLength = 700;
+        File.WriteAllBytes(Path.Combine(root, result.InstallerName! + ".partial"), bytes[..prefixLength]);
+        File.WriteAllText(Path.Combine(root, "update-download.json"), JsonSerializer.Serialize(new
+        {
+            Version = result.LatestVersion,
+            DownloadUrl = result.InstallerDownloadUrl,
+            ExpectedSize = result.InstallerSize,
+            Digest = result.InstallerDigest,
+            DownloadedBytes = prefixLength,
+            ETag = "\"old\"",
+            LastModified = "Mon, 01 Jan 2024 00:00:00 GMT",
+        }));
+        var handler = new ScriptedDownloadHandler((call, request) =>
+        {
+            if (call == 1 && !ignoreRange)
+            {
+                if (responseMode == RangeResponseMode.NotSatisfiable)
+                    return new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable);
+                var etag = changeEtag ? "\"new\"" : "\"old\"";
+                var from = responseMode == RangeResponseMode.WrongStart ? prefixLength + 1 : prefixLength;
+                var response = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(bytes[prefixLength..]),
+                };
+                response.Content.Headers.ContentRange = new ContentRangeHeaderValue(from,
+                    bytes.Length - 1, bytes.Length);
+                if (responseMode == RangeResponseMode.WrongLength)
+                    response.Content.Headers.ContentLength = bytes.Length - prefixLength - 1;
+                response.Headers.ETag = new EntityTagHeaderValue(etag);
+                response.Content.Headers.LastModified = DateTimeOffset.Parse(
+                    changeLastModified ? "Tue, 02 Jan 2024 00:00:00 GMT" : "Mon, 01 Jan 2024 00:00:00 GMT");
+                return response;
+            }
+            return FullDownloadResponse(bytes);
+        });
+        using (var clients = CreateDownloadClients(workspace, handler))
+        {
+            var path = await new UpdateDownloadService(clients).DownloadInstallerAsync(result);
+            Assert(File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes), expectedDescription + " (content)");
+            var expectedCalls = !ignoreRange && !changeEtag && !changeLastModified &&
+                                responseMode == RangeResponseMode.Normal ? 1 : 2;
+            Assert(handler.Calls == expectedCalls && handler.Ranges[0] == $"bytes={prefixLength}-" &&
+                   (expectedCalls == 1 || handler.Ranges[1] is null), expectedDescription + " (request validation)");
+            TryDeleteDirectory(Path.GetDirectoryName(path)!);
+        }
+    }
+
+    private static async Task RunCompletedPartialCase(string workspace, byte[] bytes)
+    {
+        const string version = "2.0.965";
+        var result = CreateDownloadResult(version, bytes);
+        var root = Path.Combine(Path.GetTempPath(), "CloudLight Blizzard", "updates", version);
+        TryDeleteDirectory(root);
+        Directory.CreateDirectory(root);
+        var partial = Path.Combine(root, result.InstallerName! + ".partial");
+        File.WriteAllBytes(partial, bytes);
+        File.WriteAllText(Path.Combine(root, "update-download.json"), JsonSerializer.Serialize(new
+        {
+            Version = result.LatestVersion, DownloadUrl = result.InstallerDownloadUrl,
+            ExpectedSize = result.InstallerSize, Digest = result.InstallerDigest,
+            DownloadedBytes = bytes.Length, ETag = "\"old\"", LastModified = "",
+        }));
+        var handler = new ScriptedDownloadHandler((_, _) =>
+            throw new InvalidOperationException("a complete partial must not issue a Range request"));
+        using var clients = CreateDownloadClients(workspace, handler);
+        var path = await new UpdateDownloadService(clients).DownloadInstallerAsync(result);
+        Assert(handler.Calls == 0 && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes),
+            "updater verifies and promotes a partial whose size already equals the expected size");
+        TryDeleteDirectory(root);
+    }
+
+    private static async Task RunOversizedPartialCase(string workspace, byte[] bytes)
+    {
+        const string version = "2.0.966";
+        var result = CreateDownloadResult(version, bytes);
+        var root = Path.Combine(Path.GetTempPath(), "CloudLight Blizzard", "updates", version);
+        TryDeleteDirectory(root);
+        Directory.CreateDirectory(root);
+        File.WriteAllBytes(Path.Combine(root, result.InstallerName! + ".partial"), bytes.Concat(new byte[3]).ToArray());
+        File.WriteAllText(Path.Combine(root, "update-download.json"), JsonSerializer.Serialize(new
+        {
+            Version = result.LatestVersion, DownloadUrl = result.InstallerDownloadUrl,
+            ExpectedSize = result.InstallerSize, Digest = result.InstallerDigest,
+            DownloadedBytes = bytes.Length + 3, ETag = "\"old\"", LastModified = "",
+        }));
+        var handler = new ScriptedDownloadHandler((_, request) =>
+        {
+            if (request.Headers.Range is not null) throw new InvalidOperationException("oversized partial must restart without Range");
+            return FullDownloadResponse(bytes);
+        });
+        using var clients = CreateDownloadClients(workspace, handler);
+        var path = await new UpdateDownloadService(clients).DownloadInstallerAsync(result);
+        Assert(handler.Calls == 1 && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes),
+            "updater discards a partial larger than the expected size before downloading");
+        TryDeleteDirectory(root);
+    }
+
+    private static async Task RunZeroPartialCase(string workspace, byte[] bytes)
+    {
+        const string version = "2.0.967";
+        var result = CreateDownloadResult(version, bytes);
+        var root = Path.Combine(Path.GetTempPath(), "CloudLight Blizzard", "updates", version);
+        TryDeleteDirectory(root);
+        Directory.CreateDirectory(root);
+        File.WriteAllBytes(Path.Combine(root, result.InstallerName! + ".partial"), Array.Empty<byte>());
+        File.WriteAllText(Path.Combine(root, "update-download.json"), JsonSerializer.Serialize(new
+        {
+            Version = "2.0.966", DownloadUrl = "https://old.example.invalid/installer.exe",
+            ExpectedSize = bytes.Length, Digest = "sha256:" + new string('0', 64),
+            DownloadedBytes = 0, ETag = "\"old\"", LastModified = "",
+        }));
+        var handler = new ScriptedDownloadHandler((_, request) =>
+        {
+            if (request.Headers.Range is not null)
+                throw new InvalidOperationException("zero-byte partial must restart without Range");
+            return FullDownloadResponse(bytes);
+        });
+        using var clients = CreateDownloadClients(workspace, handler);
+        var path = await new UpdateDownloadService(clients).DownloadInstallerAsync(result);
+        Assert(handler.Calls == 1 && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes),
+            "updater discards zero-byte partial metadata and starts a clean full download");
+        TryDeleteDirectory(root);
+    }
+
+    private static async Task RunSnapshotAndSwitchPlanTests(string workspace, StringBuilder report)
+    {
+        var game = Path.Combine(workspace, "productization-plan-game");
+        var storeRoot = Path.Combine(workspace, "productization-plan-store");
+        Directory.CreateDirectory(game);
+        File.WriteAllText(Path.Combine(game, "Overwatch.exe"), "stable executable");
+        File.WriteAllText(Path.Combine(game, "region.dat"), "CN");
+        File.WriteAllText(Path.Combine(game, ".build.info"), "build-1");
+        var manager = new OverwatchRegionManager(storeRoot, () => false, 0);
+        Assert(await manager.StartPreparationAsync(game, GameRegion.China) == RegionBackupState.Preparing,
+            "productization fixture starts source capture");
+        File.WriteAllText(Path.Combine(game, "region.dat"), "INT");
+        File.WriteAllText(Path.Combine(game, ".build.info"), "build-2");
+        Assert(await manager.ContinuePreparationAsync(game) == RegionBackupState.Ready,
+            "productization fixture completes a two-region snapshot");
+
+        var status = await manager.GetStatusAsync(game, verifyFiles: false);
+        Assert(status.ActiveGenerationId is { Length: > 0 }, "snapshot fixture has an active generation");
+        var generationId = status.ActiveGenerationId!;
+        var pointerBefore = File.ReadAllText(Path.Combine(storeRoot, "active-generation.json"));
+        var gameBefore = Directory.EnumerateFiles(game, "*", SearchOption.AllDirectories).ToDictionary(
+            path => Path.GetRelativePath(game, path), File.ReadAllBytes, StringComparer.OrdinalIgnoreCase);
+        var plan = await manager.CreateSwitchPlanAsync(game, GameRegion.China);
+        Assert(plan.CanExecute && plan.FilesToRestore.Any(item => item.RelativePath == "region.dat"),
+            "switch preview contains the same restore operation the executor will use");
+        Assert(File.ReadAllText(Path.Combine(storeRoot, "active-generation.json")) == pointerBefore &&
+               Directory.EnumerateFiles(game, "*", SearchOption.AllDirectories).ToDictionary(
+                   path => Path.GetRelativePath(game, path), File.ReadAllBytes, StringComparer.OrdinalIgnoreCase)
+                   .All(pair => gameBefore.TryGetValue(pair.Key, out var before) && before.AsSpan().SequenceEqual(pair.Value)),
+            "switch preview is read-only and leaves game files and active pointer unchanged");
+        plan.RequiredDiskSpace = long.MaxValue;
+        plan.Blockers.Add("测试：磁盘空间不足");
+        Assert(!plan.CanExecute, "switch preview blocks insufficient disk space instead of offering continue");
+        plan.Blockers.RemoveAt(plan.Blockers.Count - 1);
+        plan.RequiredDiskSpace = plan.EstimatedBytes + 256L * 1024 * 1024;
+
+        var snapshots = new SnapshotManagerService(manager);
+        var listed = snapshots.List();
+        Assert(listed.Count == 1 && listed[0].GenerationId == generationId && listed[0].FileCount > 0,
+            "snapshot manager lists managed generation metadata and file count");
+        var verified = await snapshots.VerifyAsync(game, generationId);
+        Assert(verified.State == SnapshotDisplayState.Normal && verified.DamagedCount == 0,
+            "snapshot manager verifies the active generation through the existing validator");
+        var chinaBackup = new OverwatchRegionBackupStore(storeRoot).BackupFile(generationId, GameRegion.China, "region.dat");
+        var originalChina = File.ReadAllBytes(chinaBackup);
+        File.WriteAllBytes(chinaBackup, originalChina.Select(value => (byte)(value ^ 0x1)).ToArray());
+        var corrupt = await snapshots.VerifyAsync(game, generationId);
+        var corruptStatus = await manager.GetStatusAsync(game, verifyFiles: true, verifyBackupHashes: true);
+        Assert(corrupt.State == SnapshotDisplayState.Corrupt && corrupt.DamagedCount > 0,
+            $"snapshot verification exposes a corrupted backup (state={corrupt.State}, damaged={corrupt.DamagedCount}, missing={corrupt.MissingCount}, summary={corrupt.Summary}, eligibility={corruptStatus.SwitchEligibility}, issues={corruptStatus.BackupFileIssueCount})");
+        File.WriteAllBytes(chinaBackup, originalChina);
+        var activeDeleteBlocked = false;
+        try { snapshots.Delete(generationId); }
+        catch (InvalidOperationException) { activeDeleteBlocked = true; }
+        Assert(activeDeleteBlocked, "active snapshot deletion is blocked");
+        var unsafeDeleteBlocked = false;
+        try { snapshots.Delete("../outside"); }
+        catch (InvalidDataException) { unsafeDeleteBlocked = true; }
+        Assert(unsafeDeleteBlocked, "path traversal snapshot deletion is blocked");
+
+        foreach (var unsafePath in new[] { "....\\file", @"C:\\outside", @"\\server\\share", "..\\outside" })
+        {
+            var rejected = false;
+            try { _ = OverwatchRegionBackupStore.SafeCombine(game, unsafePath); }
+            catch (InvalidDataException) { rejected = true; }
+            Assert(rejected, $"unsafe managed path is rejected: {unsafePath}");
+        }
+        var driveRoot = Path.GetPathRoot(Path.GetFullPath(game))!;
+        var rootCandidate = OverwatchRegionBackupStore.SafeCombine(driveRoot, "CloudLight-Blizzard-root-test.txt");
+        Assert(string.Equals(rootCandidate, Path.Combine(driveRoot, "CloudLight-Blizzard-root-test.txt"),
+                   StringComparison.OrdinalIgnoreCase),
+            "managed path normalization preserves a filesystem root drive");
+
+        var outsideRoot = Path.Combine(workspace, "snapshot-junction-target");
+        var outsideSentinel = Path.Combine(outsideRoot, "sentinel.txt");
+        Directory.CreateDirectory(outsideRoot);
+        File.WriteAllText(outsideSentinel, "must survive");
+        var linkRoot = Path.Combine(storeRoot, "generations", "forged-junction");
+        var junctionTested = false;
+        try
+        {
+            Directory.CreateSymbolicLink(linkRoot, outsideRoot);
+            junctionTested = true;
+            var linkDeleteBlocked = false;
+            try { snapshots.Delete("forged-junction"); }
+            catch (InvalidDataException) { linkDeleteBlocked = true; }
+            Assert(linkDeleteBlocked && File.Exists(outsideSentinel) && File.ReadAllText(outsideSentinel) == "must survive",
+                "snapshot deletion rejects a reparse-point generation and preserves its outside target");
+        }
+        catch (UnauthorizedAccessException) { }
+        catch (PlatformNotSupportedException) { }
+        catch (IOException) { }
+        Assert(!junctionTested || !listed.Any(item => item.GenerationId == "forged-junction"),
+            "snapshot list never treats a reparse-point directory as a managed generation");
+
+        var malformedRoot = Path.Combine(storeRoot, "generations", "forged-pair");
+        Directory.CreateDirectory(malformedRoot);
+        File.WriteAllText(Path.Combine(malformedRoot, "pair.json"), "{\"SchemaVersion\":999}");
+        var malformedDeleteBlocked = false;
+        try { snapshots.Delete("forged-pair"); }
+        catch (InvalidOperationException) { malformedDeleteBlocked = true; }
+        Assert(malformedDeleteBlocked && Directory.Exists(malformedRoot),
+            "malformed or forged pair.json cannot authorize snapshot deletion");
+
+        var emptyManager = new OverwatchRegionManager(Path.Combine(workspace, "empty-productization-store"), () => false, 0);
+        var invalidPlan = await emptyManager.CreateSwitchPlanAsync(game, GameRegion.International);
+        Assert(!invalidPlan.CanExecute && invalidPlan.Blockers.Count > 0,
+            "switch preview blocks when no valid snapshot exists");
+
+        var pointerBeforeStalePlan = File.ReadAllText(Path.Combine(storeRoot, "active-generation.json"));
+        File.WriteAllText(Path.Combine(game, "region.dat"), "STALE");
+        var stalePlanBlocked = false;
+        try { await manager.ExecuteSwitchPlanAsync(game, plan); }
+        catch (InvalidDataException) { stalePlanBlocked = true; }
+        Assert(stalePlanBlocked && File.ReadAllText(Path.Combine(storeRoot, "active-generation.json")) == pointerBeforeStalePlan &&
+               File.ReadAllText(Path.Combine(game, "region.dat")) == "STALE",
+            "stale switch plan is revalidated and stops before changing files or active generation");
+        File.WriteAllText(Path.Combine(game, "region.dat"), "INT");
+
+        var executed = await manager.ExecuteSwitchPlanAsync(game, plan);
+        Assert(executed.Outcome == RegionSwitchOutcome.Success && File.ReadAllText(Path.Combine(game, "region.dat")) == "CN",
+            "executor applies the exact preview plan after confirmation");
+        report.AppendLine("TEST 12 snapshots and switch preview: PASS (list/verify/corrupt/delete safety/read-only preview/shared plan/disk and invalid snapshot blockers)");
+    }
+
+    private static async Task RunDiagnosticsAndNotificationTests(string workspace, StringBuilder report)
+    {
+        const string secretDetails = "Authorization: Bearer abcdef\n" +
+            "ProxyUrl=http://user:password@127.0.0.1:7897\n" +
+            "token=abcdef\naccess_token=abcdef\nrefresh_token=abcdef\n" +
+            "cookie=session-cookie-value\nset-cookie=session-set-cookie-value\n" +
+            "SESSDATA=fake-sessdata\nbili_jct=fake-bili-csrf\n" +
+            "DedeUserID=42\nDedeUserID__ckMd5=fake-ckmd5\nbuvid3=fake-buvid3\n" +
+            "buvid4=fake-buvid4\nb_nut=fake-bnut\nsid=fake-sid\n" +
+            "LIVE_BUVID=fake-live-buvid\ncsrf=fake-csrf\ncsrf_token=fake-csrf-token\n" +
+            "GITHUB_TOKEN=abcdef\nCLOUDFLARE_API_TOKEN=abcdef\n" +
+            "password=abcdef\npasswd=abcdef\nsecret=abcdef";
+        var reportModel = new DiagnosticRunReport
+        {
+            AppVersion = "2.1.0",
+            StartedAt = DateTimeOffset.Now.AddSeconds(-1),
+            CompletedAt = DateTimeOffset.Now,
+            Checks = [
+                new DiagnosticCheck { Id = "healthy", Category = "测试", Name = "正常", Status = DiagnosticSeverity.Healthy, Summary = "正常" },
+                new DiagnosticCheck { Id = "warning", Category = "测试", Name = "警告", Status = DiagnosticSeverity.Warning, Summary = "警告" },
+                new DiagnosticCheck { Id = "error", Category = "测试", Name = "错误", Status = DiagnosticSeverity.Error, Summary = "错误", Details = secretDetails },
+            ],
+        };
+        Assert(reportModel.HealthyCount == 1 && reportModel.WarningCount == 1 && reportModel.ErrorCount == 1 &&
+               reportModel.OverallText == "需要处理错误", "diagnostics model exposes Healthy/Warning/Error summaries");
+        var unsafeText = DiagnosticSanitizer.Sanitize(
+            "ProxyUrl=http://user:password@127.0.0.1:7897; GITHUB_TOKEN=diagnostic-secret; " +
+            "Authorization: Bearer diagnostic-bearer; SESSDATA=fake-sessdata; " +
+            "bili_jct=fake-bili-csrf; DedeUserID__ckMd5=fake-ckmd5; csrf_token=fake-csrf-token");
+        Assert(!unsafeText.Contains("diagnostic-secret", StringComparison.Ordinal) &&
+               !unsafeText.Contains("diagnostic-bearer", StringComparison.Ordinal) &&
+               !unsafeText.Contains("fake-sessdata", StringComparison.Ordinal) &&
+               !unsafeText.Contains("fake-bili-csrf", StringComparison.Ordinal) &&
+               !unsafeText.Contains("fake-ckmd5", StringComparison.Ordinal) &&
+               !unsafeText.Contains("fake-csrf-token", StringComparison.Ordinal) &&
+               unsafeText.Contains("***:***", StringComparison.Ordinal), "diagnostic sanitizer removes credentials and bearer tokens");
+
+        if (OperatingSystem.IsWindows())
+        {
+            const string bilibiliCredential = "SESSDATA=fake-sessdata; bili_jct=fake-bili-csrf; DedeUserID=42";
+            var encrypted = DpapiCredentialStore.Protect(bilibiliCredential);
+            Assert(!encrypted.Contains(bilibiliCredential, StringComparison.Ordinal) &&
+                   DpapiCredentialStore.Unprotect(encrypted) == bilibiliCredential,
+                "Bilibili credentials round-trip through Windows CurrentUser DPAPI without plaintext blob");
+        }
+
+        var dropsHost = new DropsHostService();
+        using (var dropsVm = new DropsViewModel(dropsHost, TimeSpan.FromSeconds(1),
+                   TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), null))
+        {
+            using var bilibiliState = JsonDocument.Parse("""
+                {"platform":"bilibili","networkMode":"DIRECT","account":{"loggedIn":true,"uid":42,"userName":"Cloudlight"},
+                 "rooms":[{"id":101,"name":"OWCS","enabled":true,"liveStatus":1}],
+                 "settings":{"watchMode":"multi","sessionsPerRoom":80,"reconnectEnabled":true},
+                 "tasks":[{"id":"task-a","name":"观看 300 分钟","current":204,"limit":300,"percent":68,"status":"进行中"},
+                           {"id":"task-b","name":"观看 120 分钟","current":120,"limit":120,"percent":100,"completed":true,"claimable":true,"status":"可领取"}],
+                 "sessions":{"configuredSessions":80,"activeSessions":76,"connectingSessions":2,"retryingSessions":2,"failedSessions":0,"sessions":[]}}
+                """);
+            dropsVm.ApplyState(DropsPlatform.Bilibili, bilibiliState.RootElement);
+            Assert(dropsVm.Platforms.Count == 4 && dropsVm.Platforms.Any(item => item.Platform == DropsPlatform.Bilibili) &&
+                   dropsVm.BilibiliDetails.LoggedIn && dropsVm.BilibiliDetails.Tasks.Count == 2 &&
+                   dropsVm.BilibiliDetails.ConfiguredSessions == 80 && dropsVm.BilibiliDetails.ActiveSessions == 76 &&
+                   dropsVm.BilibiliDetails.NetworkMode == "DIRECT",
+                "Bilibili is projected through the shared four-platform Drops state and JSONL fields");
+            var bilibili = dropsVm.BilibiliDetails;
+            Assert(!typeof(DropsPlatformViewModel).GetProperties().Any(property =>
+                           property.Name is "RecoveryStageText" or "LastHeartbeatText" or
+                           "LastProgressText" or "LastReconnectText" or "NextRetryText") &&
+                   typeof(DropsViewModel).GetMethod("RestartWorkerAsync") is null &&
+                   typeof(DropsHostService).GetMethod("RestartAsync") is not null &&
+                   Enum.GetNames<DropsConnectionState>().Contains("WaitingRetry") &&
+                   Enum.GetNames<DropsConnectionState>().Contains("Recovering"),
+                "Drops 页面移除独立自愈展示/UI-only 重启入口，但保留 Worker 重启与恢复状态模型");
+            using var emptyBilibiliState = JsonDocument.Parse("""
+                {"running":false,"networkMode":"DIRECT","account":{"loggedIn":false,"uid":0,"userName":""},
+                 "rooms":[],"settings":{"watchMode":"standard","sessionsPerRoom":1},
+                 "sessions":{"configuredSessions":0,"activeSessions":0,"connectingSessions":0,"retryingSessions":0,"failedSessions":0,"sessions":[]}}
+                """);
+            dropsVm.ApplyState(DropsPlatform.Bilibili, emptyBilibiliState.RootElement);
+            Assert(!dropsVm.BilibiliQuickStart.Steps[0].Satisfied &&
+                   !dropsVm.BilibiliQuickStart.Steps[1].Satisfied,
+                "Bilibili quick-start uses live account/room state for the incomplete login and room steps");
+            bilibili.HandleEvent("account", JsonSerializer.SerializeToElement(new
+            {
+                loggedIn = true, uid = 42, userName = "Cloudlight",
+            }));
+            Assert(dropsVm.BilibiliQuickStart.Steps[0].Satisfied,
+                "Bilibili quick-start step 1 completes immediately after the account event");
+            dropsVm.ApplyState(DropsPlatform.Bilibili, bilibiliState.RootElement);
+            Assert(dropsVm.BilibiliQuickStart.Steps[1].Satisfied &&
+                   dropsVm.BilibiliQuickStart.Steps[2].Satisfied &&
+                   dropsVm.BilibiliQuickStart.Steps[2].StateText.Contains("多 Session", StringComparison.Ordinal) &&
+                   !dropsVm.BilibiliQuickStart.Steps[3].Satisfied,
+                "Bilibili quick-start derives room, multi-Session and stopped state from the live projection");
+            bilibili.SessionsPerRoomText = "8";
+            Assert(!dropsVm.BilibiliQuickStart.Steps[2].Satisfied &&
+                   dropsVm.BilibiliQuickStart.Steps[2].StateText.Contains("待保存", StringComparison.Ordinal),
+                "Bilibili quick-start marks an unsaved Session change as pending");
+            dropsVm.ApplyState(DropsPlatform.Bilibili, bilibiliState.RootElement);
+            dropsVm.Bilibili.Running = true;
+            Assert(dropsVm.BilibiliQuickStart.Steps[3].StateKind == "progress" &&
+                   dropsVm.BilibiliQuickStart.Steps[3].StateText.Contains("76 / 80 Session", StringComparison.Ordinal),
+                "Bilibili quick-start step 4 shows active/target Sessions while Drops is running");
+            dropsVm.Bilibili.Running = false;
+            Assert(!dropsVm.BilibiliQuickStart.Steps[3].Satisfied &&
+                   dropsVm.BilibiliQuickStart.Steps[3].StateText.Contains("未开始", StringComparison.Ordinal),
+                "Bilibili quick-start step 4 returns to not-started after Drops stops");
+            dropsVm.UpdateProxySettings(true, "http://127.0.0.1:7897", true, true);
+            Assert(bilibili.BilibiliUseProxy && bilibili.GlobalProxyEnabled &&
+                   bilibili.NetworkMode == "PROXY" && bilibili.ProxyEndpointText == "127.0.0.1:7897" &&
+                   bilibili.NetworkPolicyText.Contains("全局代理", StringComparison.Ordinal),
+                "Bilibili VM projects the explicit global proxy policy without exposing credentials");
+            dropsVm.UpdateProxySettings(false, "", false, false);
+            Assert(bilibili.ScanQrLoginCommand is not null && bilibili.CancelQrCommand is not null &&
+                   bilibili.LogoutCommand is not null && bilibili.DiscoverCommand is not null &&
+                   bilibili.AddRoomCommand is not null && bilibili.RemoveRoomCommand is not null &&
+                   bilibili.StartCommand is not null && bilibili.StopCommand is not null &&
+                   bilibili.RefreshCommand is not null && bilibili.ClaimRewardCommand is not null,
+                "Bilibili page operations are exposed as VM commands");
+            Assert(bilibili.Rooms.Count == 1 && bilibili.Tasks.Count == 2 && bilibili.Sessions is not null &&
+                   bilibili.ConfiguredSessions == 80 && bilibili.ActiveSessions == 76 &&
+                   bilibili.ConnectingSessions == 2 && bilibili.RetryingSessions == 2 &&
+                   bilibili.FailedSessions == 0 && bilibili.NetworkMode == "DIRECT" &&
+                   bilibili.AutoTaskProgress,
+                "Bilibili rooms, official tasks and session aggregate properties are bindable");
+            dropsVm.SelectPlatform(DropsPlatform.Bilibili);
+            Assert(dropsVm.SelectedPlatform == DropsPlatform.Bilibili &&
+                   dropsVm.BilibiliPanelVisibility == Visibility.Visible &&
+                   dropsVm.SoopPanelVisibility == Visibility.Collapsed &&
+                   dropsVm.YouTubePanelVisibility == Visibility.Collapsed &&
+                   dropsVm.TwitchPanelVisibility == Visibility.Collapsed,
+                "Bilibili platform selection drives the bound content visibility");
+            var changedProperties = new HashSet<string>(StringComparer.Ordinal);
+            bilibili.PropertyChanged += (_, args) =>
+            {
+                if (!string.IsNullOrWhiteSpace(args.PropertyName)) changedProperties.Add(args.PropertyName);
+            };
+            bilibili.SessionsPerRoomText = "8";
+            using var waitingQr = JsonDocument.Parse("{\"state\":\"waiting_scan\",\"message\":\"等待扫码\"}");
+            bilibili.HandleEvent("qr_login", waitingQr.RootElement);
+            var qrVisibleWhileWaiting = bilibili.QrAreaVisibility == Visibility.Visible;
+            using var successQr = JsonDocument.Parse("{\"state\":\"success\",\"message\":\"登录成功\"}");
+            bilibili.HandleEvent("qr_login", successQr.RootElement);
+            Assert(qrVisibleWhileWaiting && changedProperties.Contains(nameof(BilibiliDropsViewModel.SessionsPerRoom)) &&
+                   bilibili.SessionsPerRoom == 8 && bilibili.QrState == "success" &&
+                   bilibili.QrAreaVisibility == Visibility.Collapsed,
+                "Bilibili VM raises PropertyChanged for settings and closes the QR area after success");
+        }
+        dropsHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+        var main = new MainViewModel();
+        string? secretLog = null;
+        string? zip = null;
+        try
+        {
+            main.Settings.EnableProxy = true;
+            main.Settings.ProxyUrl = "http://user:password@127.0.0.1:7897";
+            var diagnostic = new DiagnosticService(main);
+            var readOnlySettings = new AppSettings
+            {
+                LastUpdateCheckAt = DateTimeOffset.UtcNow.AddHours(-2),
+                LastUpdateFailure = "previous failure",
+                UpdateChannel = UpdateChannel.Stable,
+            };
+            var readOnlyAt = readOnlySettings.LastUpdateCheckAt;
+            var readOnlyFailure = readOnlySettings.LastUpdateFailure;
+            var readOnlyCoordinator = new UpdateCheckCoordinator(
+                new StubUpdateService(UpdateResult("2.1.0", hasUpdate: false)), readOnlySettings);
+            var readOnlyResult = await readOnlyCoordinator.CheckReadOnlyAsync();
+            Assert(readOnlyResult.Status == UpdateCheckResultStatus.Success &&
+                   readOnlyCoordinator.LastResult is null && readOnlyCoordinator.LastCheckAt is null &&
+                   readOnlySettings.LastUpdateCheckAt == readOnlyAt &&
+                   readOnlySettings.LastUpdateFailure == readOnlyFailure,
+                "diagnostic-style update metadata probing is read-only and does not update persisted check state");
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            var cancelledReport = await diagnostic.RunAsync(cancelled.Token);
+            Assert(cancelledReport.Cancelled, "diagnostics returns a partial cancelled report without throwing");
+
+            Directory.CreateDirectory(AppPaths.Current.LogsDir);
+            secretLog = Path.Combine(AppPaths.Current.LogsDir, $"diagnostic-selftest-{Guid.NewGuid():N}.log");
+            await File.WriteAllTextAsync(secretLog,
+                secretDetails + "\nGITHUB_TOKEN=diagnostic-secret\nAuthorization: Bearer diagnostic-bearer\n");
+            zip = await diagnostic.ExportBundleAsync(reportModel);
+            using var archive = ZipFile.OpenRead(zip);
+            var names = archive.Entries.Select(entry => entry.FullName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Assert(names.Contains("diagnostics.json") && names.Contains("diagnostics.txt") &&
+                   names.Contains("environment.txt") && names.Contains("snapshot-summary.json") &&
+                   names.Contains("update-summary.json") && names.Contains("drops-summary.json"),
+                "diagnostics export contains the required summary files");
+            var requiredEntries = new[] { "diagnostics.json", "diagnostics.txt", "environment.txt" };
+            foreach (var required in requiredEntries)
+            {
+                var entry = archive.GetEntry(required);
+                Assert(entry is not null, $"diagnostics ZIP includes {required}");
+                using var reader = new StreamReader(entry!.Open());
+                var text = reader.ReadToEnd();
+                Assert(!text.Contains("abcdef", StringComparison.Ordinal) &&
+                       !text.Contains("user:password", StringComparison.Ordinal) &&
+                       !text.Contains("session-cookie-value", StringComparison.Ordinal) &&
+                       !text.Contains("session-set-cookie-value", StringComparison.Ordinal) &&
+                       !text.Contains("fake-sessdata", StringComparison.Ordinal) &&
+                       !text.Contains("fake-bili-csrf", StringComparison.Ordinal) &&
+                       !text.Contains("fake-ckmd5", StringComparison.Ordinal) &&
+                       !text.Contains("fake-csrf-token", StringComparison.Ordinal),
+                    $"{required} redacts all injected secret values");
+            }
+            foreach (var entry in archive.Entries.Where(item => item.FullName.StartsWith("logs/", StringComparison.OrdinalIgnoreCase)))
+            {
+                using var reader = new StreamReader(entry.Open());
+                var text = reader.ReadToEnd();
+                Assert(!text.Contains("abcdef", StringComparison.Ordinal) &&
+                       !text.Contains("diagnostic-secret", StringComparison.Ordinal) &&
+                       !text.Contains("diagnostic-bearer", StringComparison.Ordinal) &&
+                       !text.Contains("user:password", StringComparison.Ordinal) &&
+                       !text.Contains("fake-sessdata", StringComparison.Ordinal) &&
+                       !text.Contains("fake-bili-csrf", StringComparison.Ordinal) &&
+                       !text.Contains("fake-ckmd5", StringComparison.Ordinal) &&
+                       !text.Contains("fake-csrf-token", StringComparison.Ordinal),
+                    "diagnostic log entries redact injected secret values");
+            }
+            Assert(DiagnosticService.TryNormalizeZipEntryName("logs\\app.log", out var normalized) &&
+                   normalized == "logs/app.log" &&
+                   !DiagnosticService.TryNormalizeZipEntryName("....\\file", out _) &&
+                   !DiagnosticService.TryNormalizeZipEntryName(@"C:\\Users\\someone\\log.txt", out _) &&
+                   !DiagnosticService.TryNormalizeZipEntryName(@"\\server\\share\\log.txt", out _) &&
+                   !DiagnosticService.TryNormalizeZipEntryName("../file", out _),
+                "diagnostic ZIP entry names normalize safely and reject traversal/absolute paths");
+            Assert(!File.Exists(Path.Combine(AppPaths.Current.Root, ".diagnostic-write-test")),
+                "diagnostics never leaves a write-probe file behind");
+        }
+        finally
+        {
+            if (secretLog is not null) TryDeleteFile(secretLog);
+            if (zip is not null) TryDeleteFile(zip);
+            main.CloudHttpClients.Dispose();
+        }
+
+        INotificationService notification = new RecordingNotificationService();
+        notification.Initialize();
+        Assert(notification.TryNotify(new NotificationRequest("测试通知", "不会真正发送 Toast",
+                   NotificationCategory.Updates, "updates")) &&
+               ((RecordingNotificationService)notification).Requests.Single().Action == "updates",
+            "notification abstraction records actions without sending a real Toast in tests");
+        notification.Dispose();
+        using (var toast = new WindowsToastNotificationService(new AppSettings
+                   { EnableWindowsNotifications = false }))
+        {
+            toast.Initialize();
+            toast.Initialize();
+            Assert(!toast.TryNotify(new NotificationRequest("禁用通知", "不会显示",
+                       NotificationCategory.Drops)),
+                "Toast initialization is idempotent and disabled notifications never enter the OS channel");
+        }
+        var notificationRequests = new List<NotificationRequest>();
+        using (var gate = new DropsNotificationGate(notificationRequests.Add, TimeSpan.FromMilliseconds(10)))
+        {
+            for (var i = 0; i < 30; i++)
+                gate.ReportFailure(DropsPlatform.Twitch, "Twitch 连接中断", "正在自动重试。");
+            gate.ReportRecovery(DropsPlatform.Twitch, "Twitch 已恢复连接", "自动恢复流程已完成。");
+            await gate.FlushForSelfTestAsync();
+            Assert(notificationRequests.Count == 2 &&
+                   notificationRequests.Count(item => item.Message.Contains("自动重试", StringComparison.Ordinal)) == 1 &&
+                   notificationRequests.Count(item => item.Message.Contains("恢复", StringComparison.Ordinal)) == 1,
+                "Drops toast gate collapses repeated failures and emits one debounced recovery notification");
+        }
+        using (var gate = new DropsNotificationGate(_ => throw new InvalidOperationException("toast unavailable"),
+                   TimeSpan.FromMilliseconds(1)))
+        {
+            gate.ReportFailure(DropsPlatform.Soop, "SOOP 连接中断", "正在自动重试。");
+            gate.ReportRecovery(DropsPlatform.Soop, "SOOP 已恢复连接", "自动恢复流程已完成。");
+            await gate.FlushForSelfTestAsync();
+            Assert(true, "Toast notification exceptions are swallowed outside business flow");
+        }
+        var duplicateError = new InvalidOperationException($"selftest-error-{Guid.NewGuid():N}");
+        Assert(App.ShouldShowUnhandledDialog(duplicateError) &&
+               !App.ShouldShowUnhandledDialog(new InvalidOperationException(duplicateError.Message)),
+            "identical unhandled errors are throttled to one dialog while each occurrence remains loggable");
+        report.AppendLine("TEST 13 diagnostics and notifications: PASS (severity/cancel/sanitizer/ZIP required entries/no secrets/read-only/notification gate/error-dialog throttle)");
     }
 
     private static void WriteRuntimeFiles(string gameRoot)
@@ -1683,6 +2429,45 @@ public static class FeatureSelfTest
         ReleaseUrl = $"https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/tag/v{latestVersion}",
     };
 
+    private static UpdateCheckResult CreateDownloadResult(string version, byte[] bytes, string? digest = null)
+    {
+        var installerName = $"CloudLight-Blizzard-{version}-win-x64-Setup.exe";
+        return new UpdateCheckResult
+        {
+            Status = UpdateCheckResultStatus.Success,
+            CurrentVersion = "2.1.0",
+            LatestVersion = version,
+            HasUpdate = true,
+            Tag = $"v{version}",
+            ReleaseUrl = $"https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/tag/v{version}",
+            InstallerDownloadUrl =
+                $"https://github.com/Cloud-Light125/CloudLight-Blizzard/releases/download/v{version}/{installerName}",
+            InstallerName = installerName,
+            InstallerSize = bytes.Length,
+            InstallerDigest = digest ?? "sha256:" + Convert.ToHexString(SHA256.HashData(bytes)),
+        };
+    }
+
+    private static CloudHttpClientFactory CreateDownloadClients(string workspace, HttpMessageHandler handler) =>
+        new(new AppSettings { EnableProxy = false },
+            Path.Combine(workspace, $"update-resilience-{Guid.NewGuid():N}.log"),
+            _ => new HttpClient(handler));
+
+    private static HttpResponseMessage FullDownloadResponse(byte[] bytes) => new(HttpStatusCode.OK)
+    {
+        Content = new ByteArrayContent(bytes),
+    };
+
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try { if (Directory.Exists(path)) Directory.Delete(path, true); } catch { }
+    }
+
     private sealed class InlineProgress<T> : IProgress<T>
     {
         private readonly Action<T> _report;
@@ -1715,6 +2500,22 @@ public static class FeatureSelfTest
         public StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> response) => _response = response;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             Task.FromResult(_response(request));
+    }
+
+    private sealed class ScriptedDownloadHandler : HttpMessageHandler
+    {
+        private readonly Func<int, HttpRequestMessage, HttpResponseMessage> _response;
+        public ScriptedDownloadHandler(Func<int, HttpRequestMessage, HttpResponseMessage> response) => _response = response;
+        public int Calls { get; private set; }
+        public List<string?> Ranges { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            Ranges.Add(request.Headers.Range?.ToString());
+            var call = ++Calls;
+            return Task.FromResult(_response(call, request));
+        }
     }
 
     private sealed class ThrowingHttpHandler : HttpMessageHandler
