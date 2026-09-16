@@ -6,11 +6,20 @@ import importlib
 import importlib.util
 import json
 import logging
+import math
 import os
+import re
 import sys
 import threading
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python 3.8 compatibility for source-level contract tests
+    ZoneInfo = None  # type: ignore[assignment,misc]
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Shared.protocol import (
@@ -21,10 +30,11 @@ from Shared.protocol import (
     read_json,
     run_worker,
 )
+from credentials import read_credentials, write_credentials
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "settings_version": 4,
+    "settings_version": 5,
     "auto_claim_enabled": False,
     "low_bandwidth_mode": True,
     "proxy_enabled": False,
@@ -37,6 +47,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "mission_poll_interval": 90,
     "inventory_poll_interval": 300,
     "channel_refresh_interval": 300,
+    "reauth_retry_interval": 300,
     "channel_mode": "smart",
     "manual_input": "",
     "preferred_bjid": "owesports",
@@ -46,31 +57,165 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+try:
+    if ZoneInfo is None:
+        raise KeyError("zoneinfo unavailable")
+    SOOP_TIMEZONE = ZoneInfo("Asia/Seoul")
+except KeyError:  # pragma: no cover - minimal Python images can omit the IANA database
+    # Korea has no daylight-saving transitions. Keep SOOP wall-clock
+    # semantics explicit even when the host does not provide tzdata.
+    SOOP_TIMEZONE = timezone(timedelta(hours=9), "Asia/Seoul")
+
+
+_START_TIME_FIELDS = ("startTime", "startDate", "beginTime", "openTime")
+_END_TIME_FIELDS = ("endTime", "endDate", "expireTime", "closeTime")
+_TIME_FIELDS = _START_TIME_FIELDS + _END_TIME_FIELDS
+
+
+def _soop_now(value: datetime | None = None) -> datetime:
+    if value is None:
+        return datetime.now(SOOP_TIMEZONE)
+    if value.tzinfo is None:
+        return value.replace(tzinfo=SOOP_TIMEZONE)
+    return value.astimezone(SOOP_TIMEZONE)
+
+
+def _parse_soop_datetime(value: Any) -> datetime | None:
+    """Parse a SOOP timestamp without consulting the machine-local timezone."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return _soop_now(value)
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            return None
+        seconds = numeric / 1000 if abs(numeric) >= 100_000_000_000 else numeric
+        try:
+            return datetime.fromtimestamp(seconds, timezone.utc).astimezone(SOOP_TIMEZONE)
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    text = str(value).strip()
+    if not text or text.casefold() in {"none", "null"}:
+        return None
+    if re.fullmatch(r"[+-]?\d{9,17}(?:\.\d+)?", text):
+        return _parse_soop_datetime(float(text))
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        parsed = None
+        for fmt in (
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %H:%M",
+            "%Y-%m-%d",
+            "%Y/%m/%d",
+            "%Y.%m.%d",
+        ):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    return _soop_now(parsed) if parsed is not None else None
+
+
+def _is_date_only(value: Any) -> bool:
+    return bool(re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", str(value or "").strip()))
+
+
+def _task_time_value(task: dict[str, Any], names: tuple[str, ...]) -> Any:
+    raw = task.get("raw") if isinstance(task.get("raw"), dict) else {}
+    for owner in (task, raw):
+        for name in names:
+            value = owner.get(name)
+            if value is not None and str(value).strip() and str(value).strip().casefold() not in {"none", "null"}:
+                return value
+    return None
+
+
+def _api_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().casefold() in {"1", "true", "yes", "y", "on"}
+    return bool(value)
+
+
+def normalize_task_status(
+    task: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Return one canonical SOOP lifecycle for UI, selection, and execution guards.
+
+    SOOP's ``active``/``live``-style flags are not authoritative when a time
+    window is present. Naive API timestamps are Korean wall-clock values. The
+    raw flags are used only as a compatibility fallback when no usable time
+    boundary exists.
+    """
+    normalized = dict(task)
+    completed = _api_bool(task.get("completed"))
+    start_value = _task_time_value(task, _START_TIME_FIELDS)
+    end_value = _task_time_value(task, _END_TIME_FIELDS)
+    start_at = _parse_soop_datetime(start_value)
+    end_at = _parse_soop_datetime(end_value)
+    if end_at is not None and _is_date_only(end_value):
+        end_at += timedelta(days=1)
+    current = _soop_now(now)
+
+    if completed:
+        lifecycle = "completed"
+    elif end_at is not None and current >= end_at:
+        lifecycle = "ended"
+    elif start_at is not None and current < start_at:
+        lifecycle = "notYetOpen"
+    elif start_at is not None or end_at is not None:
+        lifecycle = "active"
+    elif _api_bool(task.get("ended")):
+        lifecycle = "ended"
+    elif _api_bool(task.get("active")):
+        lifecycle = "active"
+    elif _api_bool(task.get("notYetOpen")):
+        lifecycle = "notYetOpen"
+    else:
+        lifecycle = "unknown"
+
+    normalized.update({
+        "completed": lifecycle == "completed",
+        "ended": lifecycle == "ended",
+        "active": lifecycle == "active",
+        "notYetOpen": lifecycle == "notYetOpen",
+        "lifecycle": lifecycle,
+    })
+    return normalized
+
+
+def _source_time_fields(source: Any) -> dict[str, Any]:
+    raw = getattr(source, "raw", {}) or {}
+    values = {
+        "startDate": getattr(source, "start_date", ""),
+        "endDate": getattr(source, "end_date", ""),
+    }
+    if isinstance(raw, dict):
+        for name in _TIME_FIELDS:
+            value = raw.get(name)
+            if value is not None and str(value).strip():
+                values[name] = value
+    return values
+
+
 def is_actionable_task(task: dict[str, Any], *, allow_upcoming: bool = False) -> bool:
     """Shared Worker task policy for display selection and execution inputs."""
-    if bool(task.get("eventOnly")) or bool(task.get("ended")) or bool(task.get("completed")):
+    normalized = normalize_task_status(task)
+    if _api_bool(normalized.get("eventOnly")) or normalized["ended"] or normalized["completed"]:
         return False
-    if bool(task.get("active")):
+    if normalized["active"]:
         return True
-    return allow_upcoming and bool(task.get("notYetOpen"))
-
-
-def _task_lifecycle_label(
-    *,
-    active: bool,
-    ended: bool,
-    not_yet_open: bool,
-    completed: bool = False,
-) -> str:
-    if completed:
-        return "completed"
-    if active:
-        return "active"
-    if not_yet_open:
-        return "upcoming"
-    if ended:
-        return "ended"
-    return "unknown"
+    return allow_upcoming and normalized["notYetOpen"]
 
 
 class SoopWorker(WorkerBase):
@@ -88,6 +233,10 @@ class SoopWorker(WorkerBase):
         self._states: dict[str, Any] = {}
         self._state_changed = threading.Condition()
         self._auto_start_uid = ""
+        self._reauth_guard = threading.Lock()
+        self._reauth_cancel: dict[str, threading.Event] = {}
+        self._reauth_threads: dict[str, threading.Thread] = {}
+        self._reauth_last_attempt: dict[str, float] = {}
         self._loop = asyncio.new_event_loop()
         self._loop_thread = threading.Thread(target=self._run_loop, name="soop-asyncio", daemon=True)
         self._loop_thread.start()
@@ -210,6 +359,153 @@ class SoopWorker(WorkerBase):
     def _submit(self, coroutine: Any, timeout: float = 35.0) -> Any:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result(timeout=timeout)
 
+    def _credentials_path(self, uid: str) -> Path:
+        return self.accounts_dir / uid / "credentials.dpapi"
+
+    def _has_saved_credentials(self, uid: str) -> bool:
+        return self._credentials_path(uid).is_file()
+
+    @staticmethod
+    def _is_authentication_error(exc: BaseException) -> bool:
+        current: BaseException | None = exc
+        visited: set[int] = set()
+        while current is not None and id(current) not in visited:
+            visited.add(id(current))
+            name = current.__class__.__name__.casefold()
+            message = str(current).casefold()
+            if "authentication" in name or any(marker in message for marker in (
+                "drops api 认证失败", "로그인 후 가능", "登录已失效", "not logged in",
+            )):
+                return True
+            current = current.__cause__ or current.__context__
+        return False
+
+    @staticmethod
+    def _is_auth_expired_state(state: Any) -> bool:
+        return "登录已失效" in str(getattr(state, "status", ""))
+
+    def _cancel_reauthentication(self, uid: str, *, wait: bool = False) -> bool:
+        thread: threading.Thread | None
+        with self._reauth_guard:
+            cancel = self._reauth_cancel.get(uid)
+            thread = self._reauth_threads.get(uid)
+            if cancel is not None:
+                cancel.set()
+        if wait and thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=160)
+        return thread is None or not thread.is_alive()
+
+    def _cancel_all_reauthentication(self) -> None:
+        with self._reauth_guard:
+            for cancel in self._reauth_cancel.values():
+                cancel.set()
+
+    def _allow_reauthentication(self, uid: str) -> None:
+        with self._reauth_guard:
+            current = self._reauth_threads.get(uid)
+            if current is None or not current.is_alive():
+                self._reauth_cancel.pop(uid, None)
+
+    def _publish_reauthentication_status(self, uid: str, status: str) -> None:
+        state = self._states.get(uid)
+        if state is not None:
+            state.running = False
+            state.status = status
+            event("account_status", self._state_to_dict(state))
+        self.status(status, uid)
+
+    async def _reauthenticate_once(
+        self,
+        uid: str,
+        password: str,
+        restart: bool,
+        cancel: threading.Event,
+    ) -> None:
+        manager = self._manager
+        if manager is not None:
+            await manager.stop_account_and_wait(uid)
+        if cancel.is_set() or self.shutdown_requested:
+            return
+        cookies = await self._core["auth"].login(uid, password, config=self._app_config())
+        if cancel.is_set() or self.shutdown_requested:
+            return
+        # The login endpoint returning cookies is not sufficient: validate the
+        # new Session against the Drops API before considering recovery done.
+        refreshed = await self._refresh_saved_account(cookies)
+        self._state_callback(refreshed)
+        if restart and not cancel.is_set() and not self.shutdown_requested:
+            if self._manager is None:
+                self._manager = self._core["multi"].MultiMinerManager(
+                    on_state=self._state_callback,
+                    channel_config=self._channel_config(),
+                    app_config=self._app_config(),
+                )
+            await self._manager.start_account(cookies)
+
+    def _schedule_reauthentication(self, uid: str, *, restart: bool) -> bool:
+        with self._reauth_guard:
+            current = self._reauth_threads.get(uid)
+            current_cancel = self._reauth_cancel.get(uid)
+            if current is not None and current.is_alive() and current_cancel is not None and not current_cancel.is_set():
+                return True
+            cancel = threading.Event()
+            self._reauth_cancel[uid] = cancel
+            thread = threading.Thread(
+                target=self._reauthentication_loop,
+                args=(uid, restart, cancel),
+                name=f"soop-reauth-{uid}",
+                daemon=True,
+            )
+            self._reauth_threads[uid] = thread
+            thread.start()
+        return True
+
+    def _reauthentication_loop(self, uid: str, restart: bool, cancel: threading.Event) -> None:
+        try:
+            credentials = read_credentials(self._credentials_path(uid))
+        except Exception as exc:
+            self.logger.warning("[%s] 无法读取已保存的 SOOP 登录凭据: %s", uid, exc)
+            self._publish_reauthentication_status(uid, "自动重新登录不可用，请重新添加账号")
+            return
+        if credentials is None or credentials[0] != uid:
+            self.logger.warning("[%s] SOOP Session 已失效，但没有可用的加密登录凭据。", uid)
+            self._publish_reauthentication_status(uid, "未保存登录密码，请重新添加账号")
+            return
+
+        _, password = credentials
+        attempt = 0
+        while not cancel.is_set() and not self.shutdown_requested:
+            interval = int(self.settings.get("reauth_retry_interval", 300))
+            last_attempt = self._reauth_last_attempt.get(uid, 0.0)
+            remaining = max(0.0, interval - (time.monotonic() - last_attempt))
+            if remaining and cancel.wait(remaining):
+                return
+            attempt += 1
+            self._reauth_last_attempt[uid] = time.monotonic()
+            self.logger.info("[%s] SOOP Session 已失效，正在进行第 %d 次自动重新登录。", uid, attempt)
+            self._publish_reauthentication_status(uid, "正在自动重新登录")
+            try:
+                self._submit(self._reauthenticate_once(uid, password, restart, cancel), timeout=150)
+                if cancel.is_set() or self.shutdown_requested:
+                    return
+                if restart:
+                    self.running = True
+                self.logger.info("[%s] SOOP 自动重新登录成功。", uid)
+                event("account_reauthenticated", {"userid": uid, "restarted": restart})
+                return
+            except Exception as exc:
+                if cancel.is_set() or self.shutdown_requested:
+                    return
+                self.logger.warning("[%s] SOOP 自动重新登录失败，将在 %d 秒后重试: %s", uid, interval, exc)
+                self._publish_reauthentication_status(uid, f"自动重新登录失败，{interval} 秒后重试")
+
+    def _handle_authentication_failure(self, uid: str, *, restart: bool) -> bool:
+        if not self._has_saved_credentials(uid):
+            self._publish_reauthentication_status(uid, "未保存登录密码，请重新添加账号")
+            return False
+        self._schedule_reauthentication(uid, restart=restart)
+        return True
+
     @staticmethod
     def _is_transient_network_error(exc: BaseException) -> bool:
         current: BaseException | None = exc
@@ -272,6 +568,8 @@ class SoopWorker(WorkerBase):
             self.status("正在刷新掉宝信息…", "正在读取直播间、任务与奖励背包")
         else:
             self.status("运行中" if active else "已停止", f"{active}/{len(self.get_accounts({}))} 个账号运行")
+        if self._is_auth_expired_state(state):
+            self._handle_authentication_failure(str(state.uid), restart=True)
 
     @staticmethod
     def _mission_is_completed(mission: Any, items: list[Any] | None = None) -> bool:
@@ -286,15 +584,11 @@ class SoopWorker(WorkerBase):
         not_yet_open = bool(getattr(mission, "is_not_yet_open", False))
         items = list(getattr(mission, "items", []))
         completed = SoopWorker._mission_is_completed(mission, items)
-        return {
+        row = {
             "id": mission.drops_idx, "title": mission.title, "type": mission.type_label,
-            "startDate": mission.start_date, "endDate": mission.end_date,
             "categoryName": mission.category_name, "categoryNo": mission.category_no,
             "active": active, "ended": ended, "notYetOpen": not_yet_open,
             "completed": completed,
-            "lifecycle": _task_lifecycle_label(
-                active=active, ended=ended, not_yet_open=not_yet_open, completed=completed,
-            ),
             "source": "mission", "eventOnly": False,
             "items": [
                 {"name": item.item_name, "requiredMinutes": item.give_term, "viewMinutes": item.view_time,
@@ -302,6 +596,8 @@ class SoopWorker(WorkerBase):
                 for item in items
             ],
         }
+        row.update(_source_time_fields(mission))
+        return normalize_task_status(row)
 
     @staticmethod
     def _event_to_dict(activity: Any) -> dict[str, Any]:
@@ -309,19 +605,17 @@ class SoopWorker(WorkerBase):
         active = bool(getattr(activity, "is_event_active", False))
         ended = bool(getattr(activity, "is_truly_ended", not active))
         not_yet_open = bool(getattr(activity, "is_not_yet_open", False))
-        return {
+        row = {
             "id": activity.drops_idx, "title": activity.title, "type": activity.type_label,
-            "startDate": activity.start_date, "endDate": activity.end_date,
             "categoryName": str(raw.get("cateName") or raw.get("categoryName") or ""),
             "categoryNo": str(raw.get("cateNo") or raw.get("categoryNo") or ""),
             "active": active, "ended": ended, "notYetOpen": not_yet_open,
             "completed": False,
-            "lifecycle": _task_lifecycle_label(
-                active=active, ended=ended, not_yet_open=not_yet_open,
-            ),
             "source": "event", "eventOnly": True, "joined": bool(getattr(activity, "acct_conn", False)),
             "items": [],
         }
+        row.update(_source_time_fields(activity))
+        return normalize_task_status(row)
 
     @staticmethod
     def _inventory_to_dict(item: Any) -> dict[str, Any]:
@@ -429,11 +723,11 @@ class SoopWorker(WorkerBase):
         return self._effective_settings()
 
     def _validate_settings(self) -> None:
-        self.settings["settings_version"] = 4
+        self.settings["settings_version"] = 5
         self.settings["primary_account_uid"] = str(self.settings.get("primary_account_uid", "")).strip()
         for name, minimum, maximum in (
             ("mission_poll_interval", 30, 600), ("inventory_poll_interval", 60, 1800),
-            ("channel_refresh_interval", 60, 1800),
+            ("channel_refresh_interval", 60, 1800), ("reauth_retry_interval", 30, 3600),
         ):
             self.settings[name] = max(minimum, min(maximum, int(self.settings.get(name, DEFAULT_SETTINGS[name]))))
         if self.settings.get("channel_mode") not in {"smart", "manual", "owesports"}:
@@ -443,6 +737,8 @@ class SoopWorker(WorkerBase):
         self._require_core()
         if self.running:
             return self.load_state({})
+        for uid in self._core["auth"].list_accounts():
+            self._allow_reauthentication(str(uid))
         self._manager = self._core["multi"].MultiMinerManager(
             on_state=self._state_callback, channel_config=self._channel_config(), app_config=self._app_config()
         )
@@ -452,6 +748,7 @@ class SoopWorker(WorkerBase):
         return self.load_state({})
 
     def stop(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._cancel_all_reauthentication()
         if self._manager is not None:
             try:
                 self._submit(self._manager.shutdown(), timeout=20)
@@ -511,6 +808,8 @@ class SoopWorker(WorkerBase):
                     raise RuntimeError("SOOP 账号刷新未返回状态。")
                 self._state_callback(state)
             except Exception as exc:
+                if self._is_authentication_error(exc):
+                    self._handle_authentication_failure(uid, restart=is_running)
                 errors.append(f"{uid}: {exc}")
                 self.logger.warning("SOOP mission refresh failed uid=%s: %s", uid, exc)
 
@@ -526,7 +825,7 @@ class SoopWorker(WorkerBase):
         channels = state["channels"]
         mission_ids = {
             str(task.get("id", "")) for task in tasks
-            if task.get("id") and not bool(task.get("eventOnly"))
+            if task.get("id") and is_actionable_task(task, allow_upcoming=True)
         }
         event_ids = {str(item.get("id", "")) for item in state["events"] if item.get("id")}
         active_mission_ids = {
@@ -576,8 +875,22 @@ class SoopWorker(WorkerBase):
         password = str(payload.get("password", ""))
         if not userid or not password:
             raise ValueError("账号和密码不能为空")
+        if not self._cancel_reauthentication(userid, wait=True):
+            raise RuntimeError("SOOP 自动重登仍在结束中，请稍后重试。")
         cookies = self._submit(self._core["auth"].login(userid, password, config=self._app_config()))
-        return {"userid": userid, "saved": bool(cookies)}
+        try:
+            write_credentials(self._credentials_path(userid), userid, password)
+        except Exception as exc:
+            # Do not leave an account presented as auto-recoverable when its
+            # password could not be persisted securely.
+            try:
+                self._core["auth"].remove_account(userid)
+            except Exception:
+                pass
+            raise RuntimeError("登录成功，但无法使用 Windows DPAPI 安全保存凭据。") from exc
+        self._allow_reauthentication(userid)
+        self._reauth_last_attempt.pop(userid, None)
+        return {"userid": userid, "saved": bool(cookies), "credentialSaved": True}
 
     def logout(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.delete_account(payload)
@@ -590,6 +903,8 @@ class SoopWorker(WorkerBase):
         uid = str(payload.get("userid", payload.get("uid", ""))).strip()
         if not uid:
             raise ValueError("账号不能为空")
+        if not self._cancel_reauthentication(uid, wait=True):
+            raise RuntimeError("SOOP 自动重登仍在结束中，请稍后再删除账号。")
         if self._manager is not None:
             try:
                 stopped = self._submit(self._manager.stop_account_and_wait(uid), timeout=20)
@@ -656,6 +971,7 @@ class SoopWorker(WorkerBase):
         uid = str(self.settings.get("primary_account_uid", "")).strip()
         if not uid:
             return {**self.load_state({}), "autoStartCompleted": False, "missingPrimary": True}
+        self._allow_reauthentication(uid)
 
         self.status("正在恢复 SOOP 账号…", uid)
         cookies = self._core["auth"].load_cookies(uid)
@@ -689,6 +1005,9 @@ class SoopWorker(WorkerBase):
                 if state is not None and state.status == "挂机中" and state.running:
                     break
                 if state is not None and state.status in terminal:
+                    if state.status.startswith("登录已失效") and self._handle_authentication_failure(uid, restart=True):
+                        self._state_changed.wait(timeout=1.0)
+                        continue
                     failure = ("SOOP 自动登录失败" if state.status.startswith("登录已失效")
                                else f"SOOP 自动启动失败：{state.status}")
                     break
@@ -712,6 +1031,7 @@ class SoopWorker(WorkerBase):
     def start_account(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._require_core()
         uid = str(payload.get("userid", payload.get("uid", ""))).strip()
+        self._allow_reauthentication(uid)
         retry_attempt = int(payload.get("retryAttempt", 0) or 0)
         if retry_attempt > 0:
             self.logger.debug("SOOP 正在进行第 %d 次网络恢复重试。", retry_attempt)
@@ -741,6 +1061,7 @@ class SoopWorker(WorkerBase):
 
     def stop_account(self, payload: dict[str, Any]) -> dict[str, Any]:
         uid = str(payload.get("userid", payload.get("uid", ""))).strip()
+        self._cancel_reauthentication(uid)
         if self._manager is not None:
             self._submit(self._manager.stop_account_and_wait(uid), timeout=20)
         return {"userid": uid, "stopped": True}
@@ -771,6 +1092,10 @@ class SoopWorker(WorkerBase):
             existing["eventActive"] = activity_row["active"]
             existing["activityLifecycle"] = activity_row["lifecycle"]
             existing["source"] = "mission+event"
+            for name in _TIME_FIELDS:
+                if name in activity_row:
+                    existing[name] = activity_row[name]
+            existing.update(normalize_task_status(existing))
         # Keep fully completed missions in the display/history snapshot even
         # after the event window closes.  Other ended activities remain in the
         # Core state for diagnostics but are not current WPF tasks.
@@ -875,6 +1200,7 @@ class SoopWorker(WorkerBase):
     def shutdown(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.shutdown_requested:
             return {"shutdown": True}
+        self._cancel_all_reauthentication()
         result = super().shutdown(payload)
         self._loop.call_soon_threadsafe(self._loop.stop)
         return result
