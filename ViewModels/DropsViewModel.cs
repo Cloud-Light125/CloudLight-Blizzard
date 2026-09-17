@@ -15,6 +15,9 @@ public sealed class DropsRow : ObservableObject
     public bool Enabled { get; init; }
     public double Progress { get; init; }
     public JsonElement Payload { get; init; }
+    public string SoopClaimButtonText => SoopAccountPolicy.RequiresOfficialInventory(Payload)
+        ? "打开背包"
+        : "领取选中奖励";
 
     public bool Completed { get; init; }
     public bool Claimed { get; init; }
@@ -53,6 +56,7 @@ public sealed class SoopProgressRow
     public string Channel { get; init; } = "";
     public string Campaign { get; init; } = "";
     public string Reward { get; init; } = "";
+    public string GameAccountBindingText { get; init; } = "游戏账号：无法确认";
     public int CurrentMinutes { get; init; }
     public int RequiredMinutes { get; init; }
     public double Percent { get; init; }
@@ -1908,6 +1912,8 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             AddSoopTaskRows(state);
         }
 
+        AddSoopInventoryRows(state, uid);
+
         AddSoopProgressRows(state, replaceAccount: true);
         if (state.TryGetProperty("running", out var running) && running.ValueKind is JsonValueKind.True or JsonValueKind.False)
             Soop.Running = running.GetBoolean();
@@ -1933,16 +1939,12 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         AddRows(state, "accounts", Accounts, item => new DropsRow
         {
             Id = Text(item, "uid"), Primary = Text(item, "uid"),
-            Secondary = $"登录：已保存 · 直播间：{Text(item, "channelName", "尚未进入")} · 任务：{Text(item, "missionTitle", "等待刷新")}",
+            Secondary = $"直播间：{Text(item, "channelName", "尚未进入")} · 任务：{Text(item, "missionTitle", "等待刷新")}",
             Status = (Bool(item, "primary") ? "主账号 · " : "") + (Bool(item, "running") ? "运行中" : "已停止"),
             Payload = item.Clone(),
         });
         AddSoopTaskRows(state);
-        AddRows(state, "inventory", Inventory, item => new DropsRow
-        {
-            Id = Text(item, "id"), Primary = Text(item, "name"), Secondary = Text(item, "description"),
-            Status = Bool(item, "claimed") ? "已领取" : "未领取", Payload = item.Clone(),
-        });
+        AddSoopInventoryRows(state);
         AddSoopProgressRows(state, replaceAccount: false);
         var activeAccounts = Accounts.Count(row => Bool(row.Payload, "running"));
         var availableTasks = SoopSelectableTasks.Where(row => Bool(row.Payload, "active"))
@@ -1973,7 +1975,9 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             var row = new DropsRow
             {
                 Id = Text(item, "id"), Primary = Text(item, "title"),
-                Secondary = $"{Text(item, "type")} · {Text(item, "categoryName")}",
+                Secondary = JoinDetails(
+                    $"{Text(item, "type")} · {Text(item, "categoryName")}".Trim(' ', '·'),
+                    SoopAccountPolicy.GameAccountBindingText(item)),
                 Status = SoopTaskPolicy.Status(item),
                 Completed = Bool(item, "completed"),
                 Payload = item.Clone(),
@@ -2003,12 +2007,42 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
                 Channel = Text(item, "channel", "尚未进入直播间"),
                 Campaign = Text(item, "campaign"),
                 Reward = Text(item, "reward"),
+                GameAccountBindingText = SoopAccountPolicy.GameAccountBindingText(item),
                 CurrentMinutes = (int)Number(item, "currentMinutes"),
                 RequiredMinutes = (int)Number(item, "requiredMinutes"),
                 Percent = Number(item, "percent"),
             });
         }
     }
+
+    private void AddSoopInventoryRows(JsonElement owner, string? replaceAccount = null)
+    {
+        if (!owner.TryGetProperty("inventory", out var rows) || rows.ValueKind != JsonValueKind.Array)
+            return;
+        if (replaceAccount is not null)
+        {
+            for (var index = Inventory.Count - 1; index >= 0; index--)
+                if (string.Equals(Text(Inventory[index].Payload, "uid"), replaceAccount,
+                        StringComparison.Ordinal))
+                    Inventory.RemoveAt(index);
+        }
+        foreach (var item in rows.EnumerateArray())
+        {
+            Inventory.Add(new DropsRow
+            {
+                Id = Text(item, "id"), Primary = Text(item, "name"),
+                Secondary = JoinDetails(
+                    Text(item, "description"),
+                    SoopAccountPolicy.GameAccountClaimRequirementText(item),
+                    SoopAccountPolicy.GameAccountBindingText(item)),
+                Status = Bool(item, "claimed") ? "已领取" : "未领取",
+                Payload = item.Clone(),
+            });
+        }
+    }
+
+    private static string JoinDetails(params string[] parts) =>
+        string.Join(" · ", parts.Where(part => !string.IsNullOrWhiteSpace(part)));
 
     private void ApplyYouTube(JsonElement state, DropsPlatformViewModel vm)
     {

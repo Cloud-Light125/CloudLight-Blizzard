@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -143,6 +144,110 @@ def _api_bool(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().casefold() in {"1", "true", "yes", "y", "on"}
     return bool(value)
+
+
+class GameAccountRequirement(str, Enum):
+    UNSUPPORTED = "unsupported"
+    REQUIRED = "required"
+    UNKNOWN = "unknown"
+
+
+class GameAccountLinkState(str, Enum):
+    LINKED = "linked"
+    UNLINKED = "unlinked"
+    UNKNOWN = "unknown"
+
+
+def _api_optional_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        if normalized in {"1", "true", "yes", "y", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "n", "off"}:
+            return False
+    return None
+
+
+def _activity_game_account_requirement(raw: dict[str, Any]) -> GameAccountRequirement:
+    """Parse only the activity requirement field; acctConn is user state."""
+    value = str(raw.get("ingameGiveYn") or "").strip().casefold()
+    if value in {"y", "yes", "true", "1", "on"}:
+        return GameAccountRequirement.REQUIRED
+    if value in {"n", "no", "false", "0", "off"}:
+        return GameAccountRequirement.UNSUPPORTED
+    return GameAccountRequirement.UNKNOWN
+
+
+def _inventory_game_account_requirement(raw: dict[str, Any]) -> GameAccountRequirement:
+    """Parse only itemType; acctConn never proves that binding is supported."""
+    value = str(raw.get("itemType") or "").strip()
+    if not value:
+        return GameAccountRequirement.UNKNOWN
+    return (
+        GameAccountRequirement.REQUIRED
+        if value == "4"
+        else GameAccountRequirement.UNSUPPORTED
+    )
+
+
+def _game_account_link_state(
+    requirement: GameAccountRequirement,
+    raw: dict[str, Any],
+) -> GameAccountLinkState:
+    if requirement is not GameAccountRequirement.REQUIRED or "acctConn" not in raw:
+        return GameAccountLinkState.UNKNOWN
+    linked = _api_optional_bool(raw.get("acctConn"))
+    if linked is True:
+        return GameAccountLinkState.LINKED
+    if linked is False:
+        return GameAccountLinkState.UNLINKED
+    return GameAccountLinkState.UNKNOWN
+
+
+def _claim_block_status(
+    requirement: GameAccountRequirement,
+    link_state: GameAccountLinkState,
+) -> str | None:
+    if requirement is GameAccountRequirement.UNSUPPORTED:
+        return None
+    if requirement is GameAccountRequirement.REQUIRED:
+        if link_state is GameAccountLinkState.LINKED:
+            return None
+        if link_state is GameAccountLinkState.UNLINKED:
+            return "account_not_linked"
+    return "account_link_unknown"
+
+
+def _payload_game_account_states(
+    payload: dict[str, Any],
+) -> tuple[GameAccountRequirement, GameAccountLinkState]:
+    requirement_value = str(payload.get("gameAccountRequirement") or "").strip()
+    try:
+        requirement = GameAccountRequirement(requirement_value)
+    except ValueError:
+        # Old snapshots only had a trustworthy positive requirement value.
+        requirement = (
+            GameAccountRequirement.REQUIRED
+            if payload.get("requiresGameAccount") is True
+            else GameAccountRequirement.UNKNOWN
+        )
+
+    link_value = str(payload.get("gameAccountLinkState") or "").strip()
+    try:
+        link_state = GameAccountLinkState(link_value)
+    except ValueError:
+        legacy = payload.get("gameAccountLinked")
+        if requirement is GameAccountRequirement.REQUIRED and legacy is True:
+            link_state = GameAccountLinkState.LINKED
+        elif requirement is GameAccountRequirement.REQUIRED and legacy is False:
+            link_state = GameAccountLinkState.UNLINKED
+        else:
+            link_state = GameAccountLinkState.UNKNOWN
+    return requirement, link_state
 
 
 def normalize_task_status(
@@ -584,12 +689,22 @@ class SoopWorker(WorkerBase):
         not_yet_open = bool(getattr(mission, "is_not_yet_open", False))
         items = list(getattr(mission, "items", []))
         completed = SoopWorker._mission_is_completed(mission, items)
+        raw = getattr(mission, "raw", {}) or {}
+        requirement = _activity_game_account_requirement(raw)
+        link_state = GameAccountLinkState.UNKNOWN
         row = {
             "id": mission.drops_idx, "title": mission.title, "type": mission.type_label,
             "categoryName": mission.category_name, "categoryNo": mission.category_no,
             "active": active, "ended": ended, "notYetOpen": not_yet_open,
             "completed": completed,
             "source": "mission", "eventOnly": False,
+            "gameAccountRequirement": requirement.value,
+            "gameAccountLinkState": link_state.value,
+            "gameAccountBindingStatus": SoopWorker._binding_status_text(
+                requirement, link_state
+            ),
+            "gameNo": str(raw.get("gameNo") or ""),
+            "accountLinkPath": str(raw.get("acctLinkPath") or raw.get("loginPath") or ""),
             "items": [
                 {"name": item.item_name, "requiredMinutes": item.give_term, "viewMinutes": item.view_time,
                  "percent": item.percent, "completed": item.mission_success}
@@ -605,13 +720,22 @@ class SoopWorker(WorkerBase):
         active = bool(getattr(activity, "is_event_active", False))
         ended = bool(getattr(activity, "is_truly_ended", not active))
         not_yet_open = bool(getattr(activity, "is_not_yet_open", False))
+        requirement = _activity_game_account_requirement(raw)
+        link_state = _game_account_link_state(requirement, raw)
         row = {
             "id": activity.drops_idx, "title": activity.title, "type": activity.type_label,
             "categoryName": str(raw.get("cateName") or raw.get("categoryName") or ""),
             "categoryNo": str(raw.get("cateNo") or raw.get("categoryNo") or ""),
             "active": active, "ended": ended, "notYetOpen": not_yet_open,
             "completed": False,
-            "source": "event", "eventOnly": True, "joined": bool(getattr(activity, "acct_conn", False)),
+            "source": "event", "eventOnly": True,
+            "gameAccountRequirement": requirement.value,
+            "gameAccountLinkState": link_state.value,
+            "gameAccountBindingStatus": SoopWorker._binding_status_text(
+                requirement, link_state
+            ),
+            "gameNo": str(raw.get("gameNo") or ""),
+            "accountLinkPath": str(raw.get("acctLinkPath") or raw.get("loginPath") or ""),
             "items": [],
         }
         row.update(_source_time_fields(activity))
@@ -619,11 +743,36 @@ class SoopWorker(WorkerBase):
 
     @staticmethod
     def _inventory_to_dict(item: Any) -> dict[str, Any]:
+        raw = getattr(item, "raw", {}) or {}
+        requirement = _inventory_game_account_requirement(raw)
+        link_state = _game_account_link_state(requirement, raw)
         return {
             "id": item.item_code_idx, "name": item.item_name, "claimed": item.claimed,
             "expiresAt": item.exp_date, "receivedAt": item.receive_date,
             "redeemCode": item.redeem_code or "", "description": item.description or "",
+            "gameAccountRequirement": requirement.value,
+            "gameAccountLinkState": link_state.value,
+            "gameAccountBindingStatus": SoopWorker._binding_status_text(
+                requirement, link_state
+            ),
+            "gameNo": str(raw.get("gameNo") or ""),
+            "accountLinkPath": str(raw.get("acctLinkPath") or raw.get("loginPath") or ""),
         }
+
+    @staticmethod
+    def _binding_status_text(
+        requirement: GameAccountRequirement,
+        link_state: GameAccountLinkState,
+    ) -> str:
+        if requirement is GameAccountRequirement.UNSUPPORTED:
+            return "不支持绑定"
+        if requirement is GameAccountRequirement.UNKNOWN:
+            return "无法确认"
+        if link_state is GameAccountLinkState.LINKED:
+            return "已绑定"
+        if link_state is GameAccountLinkState.UNLINKED:
+            return "未绑定"
+        return "无法确认"
 
     def _current_progress_for_state(self, state: Any) -> list[dict[str, Any]]:
         """Return the tiers that the Core says can progress on the current channel."""
@@ -646,6 +795,17 @@ class SoopWorker(WorkerBase):
             item = mission.active_item()
             if item is None:
                 continue
+            mission_raw = getattr(mission, "raw", {}) or {}
+            requirement = _activity_game_account_requirement(mission_raw)
+            activity = next((
+                value for value in getattr(state, "events", [])
+                if str(getattr(value, "drops_idx", "")) == str(mission.drops_idx)
+            ), None)
+            activity_raw = getattr(activity, "raw", {}) or {}
+            activity_requirement = _activity_game_account_requirement(activity_raw)
+            if activity_requirement is not GameAccountRequirement.UNKNOWN:
+                requirement = activity_requirement
+            link_state = _game_account_link_state(requirement, activity_raw)
             rows.append({
                 "id": f"{state.uid}:{mission.drops_idx}",
                 "account": state.uid,
@@ -655,6 +815,16 @@ class SoopWorker(WorkerBase):
                 "currentMinutes": item.view_time,
                 "requiredMinutes": item.give_term,
                 "percent": max(0, min(100, int(item.percent))),
+                "gameAccountRequirement": requirement.value,
+                "gameAccountLinkState": link_state.value,
+                "gameAccountBindingStatus": self._binding_status_text(
+                    requirement, link_state
+                ),
+                "gameNo": str(activity_raw.get("gameNo") or mission_raw.get("gameNo") or ""),
+                "accountLinkPath": str(
+                    activity_raw.get("acctLinkPath") or activity_raw.get("loginPath")
+                    or mission_raw.get("acctLinkPath") or mission_raw.get("loginPath") or ""
+                ),
             })
         return rows
 
@@ -678,7 +848,10 @@ class SoopWorker(WorkerBase):
             "selectableTasks": [task for task in tasks if is_actionable_task(task, allow_upcoming=True)],
             "allTasks": all_tasks,
             "allSelectableTasks": [task for task in all_tasks if is_actionable_task(task, allow_upcoming=True)],
-            "inventory": [self._inventory_to_dict(item) for item in state.inventory],
+            "inventory": [
+                {"uid": state.uid, **self._inventory_to_dict(item)}
+                for item in state.inventory
+            ],
             "channels": [
                 {"id": channel.user_id, "name": channel.user_nick, "broadcastNo": channel.broad_no,
                  "onAir": channel.on_air, "categories": channel.category_names, "hasDrops": channel.has_drops}
@@ -1092,6 +1265,29 @@ class SoopWorker(WorkerBase):
             existing["eventActive"] = activity_row["active"]
             existing["activityLifecycle"] = activity_row["lifecycle"]
             existing["source"] = "mission+event"
+            activity_raw = getattr(activity, "raw", {}) or {}
+            mission_requirement = GameAccountRequirement(
+                existing.get("gameAccountRequirement", GameAccountRequirement.UNKNOWN.value)
+            )
+            activity_requirement = _activity_game_account_requirement(activity_raw)
+            requirement = (
+                activity_requirement
+                if activity_requirement is not GameAccountRequirement.UNKNOWN
+                else mission_requirement
+            )
+            link_state = _game_account_link_state(requirement, activity_raw)
+            existing["gameAccountRequirement"] = requirement.value
+            existing["gameAccountLinkState"] = link_state.value
+            existing["gameAccountBindingStatus"] = self._binding_status_text(
+                requirement, link_state
+            )
+            existing["gameNo"] = str(
+                activity_raw.get("gameNo") or existing.get("gameNo") or ""
+            )
+            existing["accountLinkPath"] = str(
+                activity_raw.get("acctLinkPath") or activity_raw.get("loginPath")
+                or existing.get("accountLinkPath") or ""
+            )
             for name in _TIME_FIELDS:
                 if name in activity_row:
                     existing[name] = activity_row[name]
@@ -1157,31 +1353,69 @@ class SoopWorker(WorkerBase):
             raise ValueError("未找到要领取的 SOOP 奖励")
         if selected.get("claimed"):
             return {"id": item_id, "status": "already_claimed", "success": True}
+        selected_requirement, selected_link_state = _payload_game_account_states(selected)
+        selected_block = _claim_block_status(selected_requirement, selected_link_state)
+        if selected_block == "account_not_linked":
+            self.logger.warning(
+                "[SOOP] 奖励需要游戏账号绑定，当前账号未绑定，跳过领取 uid=%s", uid
+            )
+            return {"id": item_id, "status": "account_not_linked", "success": False}
 
         cookies = self._core["auth"].load_cookies(uid)
         if not cookies:
             raise ValueError("SOOP 登录已失效，请重新添加账号")
 
-        async def claim_and_refresh() -> tuple[Any, list[Any] | None]:
+        async def claim_and_refresh() -> tuple[Any | None, list[Any] | None, str | None]:
             context = self._core["network"].AccountNetworkContext(uid, cookies, self._app_config())
             session = await context.open()
             try:
                 client = self._core["drops"].DropsClient(session)
+                current = await client.get_inventory(with_codes=False)
+                current_item = next(
+                    (item for item in current if str(item.item_code_idx) == item_id),
+                    None,
+                )
+                if current_item is not None:
+                    raw = getattr(current_item, "raw", {}) or {}
+                    requirement = _inventory_game_account_requirement(raw)
+                    link_state = _game_account_link_state(requirement, raw)
+                    blocked = _claim_block_status(requirement, link_state)
+                    if blocked is not None:
+                        return None, current, blocked
                 result = await client.claim_and_verify(item_id, max_attempts=2)
                 try:
                     refreshed = await client.get_inventory(with_codes=True)
                 except Exception:
                     refreshed = None
-                return result, refreshed
+                return result, refreshed, None
             finally:
                 await context.close()
 
-        result, refreshed = self._submit(claim_and_refresh(), timeout=80)
+        result, refreshed, blocked = self._submit(claim_and_refresh(), timeout=80)
         if refreshed is not None and uid in self._states:
             state = self._states[uid]
             state.inventory = list(refreshed)
             self._state_callback(state)
+        if blocked == "account_not_linked":
+            self.logger.warning(
+                "[SOOP] 奖励需要游戏账号绑定，当前账号未绑定，跳过领取 uid=%s", uid
+            )
+            return {"id": item_id, "status": blocked, "success": False}
+        if blocked == "account_link_unknown":
+            self.logger.warning(
+                "[SOOP] 奖励需要游戏账号绑定，当前无法确认绑定状态，跳过领取 uid=%s", uid
+            )
+            return {"id": item_id, "status": blocked, "success": False}
+        assert result is not None
         status = result.status.value
+        if status == "account_not_linked":
+            self.logger.warning(
+                "[SOOP] 奖励需要游戏账号绑定，当前账号未绑定，跳过领取 uid=%s", uid
+            )
+        elif status == "account_link_unknown":
+            self.logger.warning(
+                "[SOOP] 奖励需要游戏账号绑定，当前无法确认绑定状态，跳过领取 uid=%s", uid
+            )
         self.logger.info("[%s] 手动领取结果：%s", uid, status)
         return {
             "id": item_id,

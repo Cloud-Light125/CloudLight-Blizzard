@@ -1,5 +1,5 @@
 ﻿#define AppName "CloudLight Blizzard"
-#define AppVer  "2.1.5"
+#define AppVer  "2.1.7"
 #define AppExe  "CloudLight Blizzard.exe"
 #ifndef PublishDir
   #define PublishDir "..\publish"
@@ -10,7 +10,7 @@ AppId={{8F3A2B10-9C4D-4E7F-A1B2-3C4D5E6F7A8B}
 AppName={#AppName}
 AppVersion={#AppVer}
 AppVerName={#AppName} {#AppVer}
-VersionInfoVersion=2.1.5.0
+VersionInfoVersion=2.1.7.0
 VersionInfoProductVersion={#AppVer}
 VersionInfoTextVersion={#AppVer}
 VersionInfoProductTextVersion={#AppVer}
@@ -31,8 +31,9 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-CloseApplications=yes
+CloseApplications=force
 CloseApplicationsFilter=CloudLight Blizzard.exe
+RestartApplications=no
 
 [Languages]
 Name: "chinese"; MessagesFile: "ChineseSimplified.isl"
@@ -41,7 +42,7 @@ Name: "chinese"; MessagesFile: "ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加快捷方式:"
 
 [Files]
-Source: "{#PublishDir}\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PublishDir}\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs; AfterInstall: RestoreUserSettingsBeforeLaunch
 ; Keep a temporary, non-installed copy so build.ps1 can verify the compressed
 ; installer payload without installing the application or touching shortcuts.
 Source: "{#PublishDir}\CloudLight Blizzard.exe"; Flags: dontcopy
@@ -52,11 +53,120 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: 
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon; AppUserModelID: "CloudLight.CloudLightBlizzard"
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "立即运行 {#AppName}"; Flags: nowait postinstall skipifsilent
+; Setup is elevated, but application settings belong to the original signed-in user.
+Filename: "{app}\{#AppExe}"; Description: "立即运行 {#AppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 var
   PayloadVerifyRequested: Boolean;
+  SettingsPreserveTestRequested: Boolean;
+  UserDataRoot: String;
+  SettingsBackupRoot: String;
+  SettingsBackupReady: Boolean;
+  SettingsRestoreAttempted: Boolean;
+
+function BackupSettingsFile(const RelativePath: String): Boolean;
+var
+  SourceFile: String;
+  BackupFile: String;
+begin
+  Result := True;
+  SourceFile := AddBackslash(UserDataRoot) + RelativePath;
+  if not FileExists(SourceFile) then
+    Exit;
+
+  BackupFile := AddBackslash(SettingsBackupRoot) + RelativePath;
+  if not ForceDirectories(ExtractFileDir(BackupFile)) then
+  begin
+    Log('SETTINGS_BACKUP FAIL create directory: ' + ExtractFileDir(BackupFile));
+    Result := False;
+    Exit;
+  end;
+  if not CopyFile(SourceFile, BackupFile, False) then
+  begin
+    Log('SETTINGS_BACKUP FAIL copy: ' + SourceFile);
+    Result := False;
+    Exit;
+  end;
+  Log('SETTINGS_BACKUP PASS: ' + RelativePath);
+end;
+
+function BackupUserSettings: Boolean;
+var
+  Stamp: String;
+begin
+  UserDataRoot := ExpandConstant('{userdocs}\CloudLight\CloudLight Blizzard');
+  { GetDateTimeString requires Char separators. Empty strings compile but fail
+    at runtime with "Type Mismatch" before any snapshot can be created. }
+  Stamp := GetDateTimeString('yyyymmdd-hhnnss', '-', ':');
+  SettingsBackupRoot := AddBackslash(UserDataRoot) +
+    'update-backups\preinstall-{#AppVer}-' + Stamp;
+  Result := True;
+  if not BackupSettingsFile('settings.json') then Result := False;
+  if not BackupSettingsFile('drops\soop\settings.json') then Result := False;
+  if not BackupSettingsFile('drops\twitch\settings.json') then Result := False;
+  if not BackupSettingsFile('drops\youtube\config.json') then Result := False;
+  if not BackupSettingsFile('drops\bilibili\settings.json') then Result := False;
+  SettingsBackupReady := Result;
+  if Result then
+    Log('SETTINGS_BACKUP COMPLETE: ' + SettingsBackupRoot)
+  else
+    Log('SETTINGS_BACKUP INCOMPLETE');
+end;
+
+function RestoreSettingsFile(const RelativePath: String): Boolean;
+var
+  SourceFile: String;
+  DestinationFile: String;
+begin
+  Result := True;
+  SourceFile := AddBackslash(SettingsBackupRoot) + RelativePath;
+  if not FileExists(SourceFile) then
+    Exit;
+
+  DestinationFile := AddBackslash(UserDataRoot) + RelativePath;
+  if not ForceDirectories(ExtractFileDir(DestinationFile)) then
+  begin
+    Log('SETTINGS_RESTORE FAIL create directory: ' + ExtractFileDir(DestinationFile));
+    Result := False;
+    Exit;
+  end;
+  if not CopyFile(SourceFile, DestinationFile, False) then
+  begin
+    Log('SETTINGS_RESTORE FAIL copy: ' + DestinationFile);
+    Result := False;
+    Exit;
+  end;
+  Log('SETTINGS_RESTORE PASS: ' + RelativePath);
+end;
+
+function RestoreUserSettings: Boolean;
+begin
+  if not SettingsBackupReady then
+  begin
+    Result := True;
+    Exit;
+  end;
+  Result := True;
+  if not RestoreSettingsFile('settings.json') then Result := False;
+  if not RestoreSettingsFile('drops\soop\settings.json') then Result := False;
+  if not RestoreSettingsFile('drops\twitch\settings.json') then Result := False;
+  if not RestoreSettingsFile('drops\youtube\config.json') then Result := False;
+  if not RestoreSettingsFile('drops\bilibili\settings.json') then Result := False;
+  if Result then
+    Log('SETTINGS_RESTORE COMPLETE: ' + SettingsBackupRoot)
+  else
+    Log('SETTINGS_RESTORE INCOMPLETE; recovery snapshot retained at: ' + SettingsBackupRoot);
+end;
+
+procedure RestoreUserSettingsBeforeLaunch;
+begin
+  if SettingsRestoreAttempted then
+    Exit;
+  SettingsRestoreAttempted := True;
+  if not RestoreUserSettings then
+    RaiseException('无法恢复安装前设置。恢复快照位于：' + SettingsBackupRoot);
+end;
 
 function HasCommandLineParam(const Name: String): Boolean;
 var
@@ -100,13 +210,77 @@ begin
   end;
 end;
 
+function VerifySettingsPreservation: Boolean;
+var
+  TestRoot: String;
+  TestDataRoot: String;
+  TestBackupRoot: String;
+  TestSettingsFile: String;
+  RestoredContents: AnsiString;
+begin
+  Result := False;
+  TestRoot := ExpandConstant('{tmp}\CloudLight-Settings-Preserve-SelfTest');
+  TestDataRoot := AddBackslash(TestRoot) + 'data';
+  TestBackupRoot := AddBackslash(TestRoot) + 'backup-' +
+    GetDateTimeString('yyyymmdd-hhnnss', '-', ':');
+  TestSettingsFile := AddBackslash(TestDataRoot) + 'settings.json';
+
+  if not ForceDirectories(TestDataRoot) then
+  begin
+    Log('SETTINGS_PRESERVE_TEST FAIL create test directory');
+    Exit;
+  end;
+  if not SaveStringToFile(TestSettingsFile, '{"proxy":"before-update"}', False) then
+  begin
+    Log('SETTINGS_PRESERVE_TEST FAIL create source settings');
+    Exit;
+  end;
+
+  UserDataRoot := TestDataRoot;
+  SettingsBackupRoot := TestBackupRoot;
+  SettingsBackupReady := BackupSettingsFile('settings.json');
+  if not SettingsBackupReady then
+  begin
+    Log('SETTINGS_PRESERVE_TEST FAIL backup');
+    Exit;
+  end;
+  if not SaveStringToFile(TestSettingsFile, '{"proxy":"installer-default"}', False) then
+  begin
+    Log('SETTINGS_PRESERVE_TEST FAIL mutate source settings');
+    Exit;
+  end;
+  if not RestoreUserSettings then
+  begin
+    Log('SETTINGS_PRESERVE_TEST FAIL restore');
+    Exit;
+  end;
+  if not LoadStringFromFile(TestSettingsFile, RestoredContents) then
+  begin
+    Log('SETTINGS_PRESERVE_TEST FAIL read restored settings');
+    Exit;
+  end;
+  if RestoredContents <> '{"proxy":"before-update"}' then
+  begin
+    Log('SETTINGS_PRESERVE_TEST FAIL restored contents mismatch');
+    Exit;
+  end;
+
+  Log('SETTINGS_PRESERVE_TEST PASS');
+  Result := True;
+end;
+
 procedure InitializeWizard;
 begin
-  if not PayloadVerifyRequested then
-    Exit;
-
-  VerifyInstallerPayload;
-  Abort;
+  if PayloadVerifyRequested then
+  begin
+    VerifyInstallerPayload;
+    Abort;
+  end;
+  if SettingsPreserveTestRequested then
+  begin
+    VerifySettingsPreservation;
+    Abort;
+  end;
 end;
 
 function IsDesktopRuntimeInstalled: Boolean;
@@ -148,7 +322,8 @@ var
   ErrorCode: Integer;
 begin
   PayloadVerifyRequested := HasCommandLineParam('/PAYLOADVERIFY');
-  if PayloadVerifyRequested then
+  SettingsPreserveTestRequested := HasCommandLineParam('/SETTINGSPRESERVETEST');
+  if PayloadVerifyRequested or SettingsPreserveTestRequested then
   begin
     Result := True;
     Exit;
@@ -163,6 +338,16 @@ begin
       ShellExec('', 'https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe',
         '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
   end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if PayloadVerifyRequested or SettingsPreserveTestRequested then
+    Exit;
+  if not BackupUserSettings then
+    Result := '无法在安装前安全备份 CloudLight Blizzard 设置。' + #13#10 +
+      '为避免设置丢失，本次安装已取消。';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

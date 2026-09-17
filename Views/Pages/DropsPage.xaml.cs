@@ -691,6 +691,17 @@ public partial class DropsPage : UserControl
     private async void OnSoopAddAccount(object sender, RoutedEventArgs e)
     {
         if (_vm == null) return;
+        if (SoopAccountPolicy.RequiresMultiAccountConfirmation(_vm.Accounts.Count))
+        {
+            var confirmed = new SoopNoticeWindow(
+                "SOOP 多账号风险提示",
+                "当前已有 SOOP 账号。\n\n继续添加多个账号可能触发 SOOP 安全机制。\n\n如果账号出现限制，需要联系 SOOP 客服处理。\n\n是否继续添加？",
+                "继续添加")
+            {
+                Owner = Window.GetWindow(this),
+            }.ShowDialog() == true;
+            if (!confirmed) return;
+        }
         try
         {
             await _vm.RequestAsync(DropsPlatform.Soop, "add_account", new { userid = SoopUserId.Text.Trim(), password = SoopPassword.Password });
@@ -773,6 +784,15 @@ public partial class DropsPage : UserControl
             ShowInfo("无法确定该奖励所属的 SOOP 账号，请刷新背包后重试。", "领取奖励");
             return;
         }
+        if (SoopAccountPolicy.RequiresOfficialInventory(row.Payload))
+        {
+            ShowSoopBindingBlockedAndOpenInventory(
+                SoopAccountPolicy.IsUnlinkedGameReward(row.Payload)
+                    ? "当前奖励需要绑定关联游戏账号。请先完成绑定后在 SOOP 官方背包领取。"
+                    : "当前奖励的游戏账号绑定状态无法确认，请前往 SOOP 官方背包领取。"
+            );
+            return;
+        }
         if (MessageBox.Show($"确认领取奖励「{row.Primary}」？", "领取奖励",
                 MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
@@ -783,7 +803,22 @@ public partial class DropsPage : UserControl
         {
             var result = await _vm.RequestAsync(
                 DropsPlatform.Soop, "claim_reward", new { userid = uid, id = row.Id });
-            var message = Text(result, "status") switch
+            var resultStatus = Text(result, "status");
+            if (resultStatus == "account_not_linked")
+            {
+                ShowSoopBindingBlockedAndOpenInventory(
+                    "当前奖励需要绑定关联游戏账号。请先完成绑定后在 SOOP 官方背包领取。"
+                );
+                return;
+            }
+            if (resultStatus == "account_link_unknown")
+            {
+                ShowSoopBindingBlockedAndOpenInventory(
+                    "当前奖励的游戏账号绑定状态无法确认，请前往 SOOP 官方背包领取。"
+                );
+                return;
+            }
+            var message = resultStatus switch
             {
                 "claimed" => "领取已确认。现在可以复制兑换码。",
                 "already_claimed" => "该奖励已经领取。",
@@ -802,6 +837,12 @@ public partial class DropsPage : UserControl
         {
             if (button != null) button.IsEnabled = true;
         }
+    }
+
+    private void ShowSoopBindingBlockedAndOpenInventory(string message)
+    {
+        ShowInfo(message, "无法在软件中领取奖励");
+        OpenSoopInventory();
     }
 
     private async void OnCopySoopCode(object sender, RoutedEventArgs e)
@@ -835,6 +876,9 @@ public partial class DropsPage : UserControl
     }
 
     private void OnOpenSoopInventory(object sender, RoutedEventArgs e)
+        => OpenSoopInventory();
+
+    private void OpenSoopInventory()
     {
         try
         {

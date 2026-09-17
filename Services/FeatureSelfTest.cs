@@ -360,6 +360,75 @@ public static class FeatureSelfTest
 
     private static void RunSoopTaskPolicyTest(StringBuilder report)
     {
+        Assert(!SoopAccountPolicy.RequiresMultiAccountConfirmation(0) &&
+               SoopAccountPolicy.RequiresMultiAccountConfirmation(1) &&
+               SoopAccountPolicy.RequiresMultiAccountConfirmation(2),
+            "SOOP add-account flow requires confirmation starting with the second account");
+
+        using var unlinkedReward = JsonDocument.Parse("""
+            {"gameAccountRequirement":"required","gameAccountLinkState":"unlinked"}
+            """);
+        using var linkedReward = JsonDocument.Parse("""
+            {"gameAccountRequirement":"required","gameAccountLinkState":"linked"}
+            """);
+        Assert(SoopAccountPolicy.IsUnlinkedGameReward(unlinkedReward.RootElement) &&
+               !SoopAccountPolicy.IsUnlinkedGameReward(linkedReward.RootElement) &&
+               !SoopAccountPolicy.CanClaimInApp(unlinkedReward.RootElement) &&
+               SoopAccountPolicy.CanClaimInApp(linkedReward.RootElement),
+            "SOOP manual claim UI allows only eligible game rewards");
+        using var noBindingReward = JsonDocument.Parse("""
+            {"gameAccountRequirement":"unsupported","gameAccountLinkState":"unknown"}
+            """);
+        using var unknownReward = JsonDocument.Parse("""
+            {"gameAccountRequirement":"required","gameAccountLinkState":"unknown"}
+            """);
+        Assert(SoopAccountPolicy.GameAccountBindingText(unlinkedReward.RootElement) == "游戏账号：未绑定" &&
+               SoopAccountPolicy.GameAccountBindingText(linkedReward.RootElement) == "游戏账号：已绑定" &&
+               SoopAccountPolicy.GameAccountBindingText(noBindingReward.RootElement) == "游戏账号：不支持绑定" &&
+               SoopAccountPolicy.GameAccountBindingText(unknownReward.RootElement) == "游戏账号：无法确认" &&
+               SoopAccountPolicy.GameAccountClaimRequirementText(unlinkedReward.RootElement) == "领取条件：需要游戏账号绑定" &&
+               SoopAccountPolicy.GameAccountClaimRequirementText(noBindingReward.RootElement) == "领取条件：无需游戏账号绑定" &&
+               !SoopAccountPolicy.IsUnlinkedGameReward(noBindingReward.RootElement) &&
+               SoopAccountPolicy.CanClaimInApp(noBindingReward.RootElement) &&
+               SoopAccountPolicy.RequiresOfficialInventory(unknownReward.RootElement),
+            "SOOP task and reward rows expose binding state per game-specific item");
+
+        var host = new DropsHostService();
+        using (var vm = new DropsViewModel(host))
+        using (var initial = JsonDocument.Parse("""
+            {"running":true,"settings":{},"accounts":[],"tasks":[],"currentProgress":[],
+             "inventory":[
+               {"uid":"account-a","id":"reward-a","name":"A","claimed":false,
+                "gameAccountRequirement":"required","gameAccountLinkState":"unlinked"},
+               {"uid":"account-b","id":"reward-b","name":"B","claimed":false,
+                "gameAccountRequirement":"required","gameAccountLinkState":"linked"}
+             ]}
+            """))
+        using (var accountUpdate = JsonDocument.Parse("""
+            {"uid":"account-a","running":true,"status":"挂机中","tasks":[],"currentProgress":[],
+             "inventory":[
+               {"uid":"account-a","id":"reward-a","name":"A","claimed":false,
+                "gameAccountRequirement":"required","gameAccountLinkState":"linked"}
+             ]}
+            """))
+        {
+            vm.ApplyState(DropsPlatform.Soop, initial.RootElement);
+            var collectionChanges = 0;
+            vm.Inventory.CollectionChanged += (_, _) => collectionChanges++;
+            vm.ApplySoopAccountStatus(accountUpdate.RootElement);
+
+            var accountA = vm.Inventory.Single(row =>
+                row.Payload.GetProperty("uid").GetString() == "account-a");
+            var accountB = vm.Inventory.Single(row =>
+                row.Payload.GetProperty("uid").GetString() == "account-b");
+            Assert(vm.Inventory.Count == 2 && collectionChanges >= 2 &&
+                   accountA.Secondary.Contains("游戏账号：已绑定", StringComparison.Ordinal) &&
+                   accountA.SoopClaimButtonText == "领取选中奖励" &&
+                   accountB.Secondary.Contains("游戏账号：已绑定", StringComparison.Ordinal) &&
+                   accountB.SoopClaimButtonText == "领取选中奖励",
+                "SOOP account_status replaces only the matching UID inventory and restores claim action");
+        }
+
         using var active = JsonDocument.Parse("""
             {"lifecycle":"active","active":false,"notYetOpen":true,"ended":false,"completed":false}
             """);
@@ -387,7 +456,7 @@ public static class FeatureSelfTest
         Assert(SoopTaskPolicy.Status(completed.RootElement) == "已完成" &&
                !SoopTaskPolicy.IsSelectable(completed.RootElement),
             "SOOP completion wins over an open activity window and is history-only");
-        report.AppendLine("SOOP normalized task policy: PASS");
+        report.AppendLine("SOOP account risk / claim eligibility / normalized task policy: PASS");
     }
 
     private static async Task RunPlatformLogTailSessionTest(string workspace, StringBuilder report)
@@ -507,7 +576,7 @@ public static class FeatureSelfTest
                 "successful update result is reused without another HTTP request");
         }
 
-        HttpRequestMessage? betaRequest = null;
+        HttpRequestMessage? prereleaseRequest = null;
         var betaJson = """
             {
               "version": "1.0.2-beta.1",
@@ -527,19 +596,17 @@ public static class FeatureSelfTest
             """;
         using (var client = new HttpClient(new StubHttpHandler(request =>
                {
-                   betaRequest = request;
+                   prereleaseRequest = request;
                    return JsonResponse(betaJson);
                })))
         using (var service = new UpdateService(client, "1.0.0"))
         {
-            var beta = await service.CheckAsync(UpdateChannel.Beta);
-            Assert(beta.Status == UpdateCheckResultStatus.Success && beta.HasUpdate &&
-                   beta.LatestVersion == "1.0.2-beta.1" &&
-                   beta.InstallerName == "CloudLight-Blizzard-1.0.2-beta.1-win-x64-Setup.exe" &&
-                   UpdateService.IsValidSha256Digest(beta.InstallerDigest),
-                "beta channel accepts prerelease releases and selects the matching installer");
-            Assert(betaRequest?.RequestUri?.Query == "?channel=beta",
-                "beta update checks pass channel=beta to the Worker");
+            var prerelease = await service.CheckAsync();
+            Assert(prerelease.FailureKind == UpdateFailureKind.InvalidResponse &&
+                   prerelease.Channel == UpdateChannel.Stable,
+                "legacy beta preference is forced onto the stable channel and prereleases are rejected");
+            Assert(string.IsNullOrEmpty(prereleaseRequest?.RequestUri?.Query),
+                "software update no longer requests the beta channel");
         }
 
         var invalidJson = releaseJson.Replace("\"version\": \"1.0.1\"", "\"version\": \"preview\"")
@@ -630,6 +697,11 @@ public static class FeatureSelfTest
                     downloaded,
                     () =>
                     {
+                        lifecycle.Add("settings saved");
+                        return true;
+                    },
+                    () =>
+                    {
                         launchToken.ThrowIfCancellationRequested();
                         tokenUsableAtLaunch = true;
                         lifecycle.Add("installer started");
@@ -638,13 +710,14 @@ public static class FeatureSelfTest
                     out _),
                 "successful installer launch requests shutdown");
             Assert(lifecycle.SequenceEqual(new[]
-                    { "download complete", "Process.Start", "installer started", "shutdown" }),
-                "shutdown is requested only after Process.Start succeeds");
+                    { "download complete", "settings saved", "Process.Start", "installer started", "shutdown" }),
+                "settings reach disk before Process.Start and shutdown is requested only after launch succeeds");
             Assert(tokenUsableAtLaunch, "installer launch does not require a disposed update CTS");
 
             var duplicateCallbackCount = 0;
             Assert(!launchCoordinator.TryLaunchAndRequestShutdown(
                     downloaded,
+                    () => true,
                     () => duplicateCallbackCount++,
                     () => { },
                     out var alreadyStartedError) &&
@@ -657,7 +730,7 @@ public static class FeatureSelfTest
 
         await RunUpdateCancellationLifecycleTest(workspace);
         RunInstallerLaunchFailureTest(workspace);
-        report.AppendLine("TEST 4A online update installer lifecycle: PASS (streams closed/verification/launch ordering/CTS cancellation/launch failure)");
+        report.AppendLine("TEST 4A online update installer lifecycle: PASS (settings persisted before launch/streams closed/verification/launch ordering/CTS cancellation/launch failure)");
 
         using (var client = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
                {
@@ -797,10 +870,23 @@ public static class FeatureSelfTest
         var coordinator = new UpdateInstallerLaunchCoordinator(
             new DelegateInstallerLauncher(_ => throw new InvalidOperationException("simulated launcher failure")));
         Assert(!coordinator.TryLaunchAndRequestShutdown(
-                installerPath, () => { }, () => shutdownRequested = true, out var error),
+                installerPath, () => true, () => { }, () => shutdownRequested = true, out var error),
             "installer launch failure is reported");
         Assert(error.Contains("simulated launcher failure", StringComparison.Ordinal) && !shutdownRequested,
             "installer launch failure never requests app shutdown");
+
+        var launchAttempted = false;
+        var persistenceCoordinator = new UpdateInstallerLaunchCoordinator(
+            new DelegateInstallerLauncher(_ =>
+            {
+                launchAttempted = true;
+                return new Process();
+            }));
+        Assert(!persistenceCoordinator.TryLaunchAndRequestShutdown(
+                installerPath, () => false, () => { }, () => shutdownRequested = true,
+                out var persistenceError) &&
+               persistenceError.Contains("保存当前设置", StringComparison.Ordinal) && !launchAttempted,
+            "failed settings persistence blocks installer launch before Process.Start");
     }
 
     private static void RunRegionPreparationGuideTest(StringBuilder report)
@@ -1693,9 +1779,42 @@ public static class FeatureSelfTest
                legacyNavigation.SoopUseProxy && legacyNavigation.YouTubeUseProxy &&
                legacyNavigation.TwitchUseProxy && !legacyNavigation.BilibiliUseProxy,
             "legacy settings keep prior Drops proxy defaults and removed navigation falls back safely");
+        var legacyBetaPath = Path.Combine(workspace, "legacy-beta-settings.json");
+        File.WriteAllText(legacyBetaPath,
+            "{\"EnableProxy\":true,\"ProxyUrl\":\"http://127.0.0.1:7897\",\"CloseToTray\":false,\"UpdateChannel\":\"Beta\"}");
+        var legacyBeta = AppSettings.LoadFrom(legacyBetaPath);
+        Assert(legacyBeta.EnableProxy && legacyBeta.ProxyUrl == "http://127.0.0.1:7897" &&
+               !legacyBeta.CloseToTray,
+            "removing beta updates preserves proxy and general settings from older files");
+
+        var durablePath = Path.Combine(workspace, "durable-settings.json");
+        var durable = new AppSettings
+        {
+            EnableProxy = true,
+            ProxyUrl = "http://127.0.0.1:7897",
+            FallbackDirect = true,
+            CloseToTray = false,
+        };
+        Assert(durable.SaveTo(durablePath), "initial durable settings save succeeds");
+        durable.StartMinimized = true;
+        Assert(durable.SaveTo(durablePath) && File.Exists(durablePath + ".bak"),
+            "subsequent durable settings save rotates the previous valid file to backup");
+        File.WriteAllText(durablePath, "{broken-json");
+        var recovered = AppSettings.LoadFrom(durablePath);
+        Assert(recovered.EnableProxy && recovered.ProxyUrl == "http://127.0.0.1:7897" &&
+               recovered.FallbackDirect && !recovered.CloseToTray &&
+               JsonDocument.Parse(File.ReadAllText(durablePath)).RootElement.ValueKind == JsonValueKind.Object,
+            "corrupt primary settings recover proxy and general settings from the last valid backup");
+
+        var blockedPath = Path.Combine(workspace, "unrecoverable-settings.json");
+        File.WriteAllText(blockedPath, "{broken-without-backup");
+        var blocked = AppSettings.LoadFrom(blockedPath);
+        blocked.EnableProxy = true;
+        Assert(!blocked.SaveTo(blockedPath) && File.ReadAllText(blockedPath) == "{broken-without-backup",
+            "unreadable settings without a backup are never overwritten by defaults");
         var current = new AccountRow { AccountId = 123456, BattleTag = "CloudLight#1234", IsActive = true, HasProfile = true };
         Assert(MainViewModel.SelectSavedAccounts(new[] { current }).Single() == current, "active saved account remains listed");
-        report.AppendLine("TEST 9 settings/account list: PASS");
+        report.AppendLine("TEST 9 settings/account list: PASS (durable atomic save/backup recovery/no default overwrite)");
     }
 
     private static void RunAppPathsMigrationTest(string workspace, StringBuilder report)
@@ -2343,7 +2462,10 @@ public static class FeatureSelfTest
         }
         dropsHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
 
-        var main = new MainViewModel();
+        var injectedMainSettings = new AppSettings();
+        var main = new MainViewModel(settings: injectedMainSettings);
+        Assert(ReferenceEquals(main.Settings, injectedMainSettings),
+            "startup passes one settings instance through the application and main view model");
         string? secretLog = null;
         string? zip = null;
         try
@@ -2355,7 +2477,6 @@ public static class FeatureSelfTest
             {
                 LastUpdateCheckAt = DateTimeOffset.UtcNow.AddHours(-2),
                 LastUpdateFailure = "previous failure",
-                UpdateChannel = UpdateChannel.Stable,
             };
             var readOnlyAt = readOnlySettings.LastUpdateCheckAt;
             var readOnlyFailure = readOnlySettings.LastUpdateFailure;
