@@ -120,6 +120,8 @@ class BrowserSession:
         self.process = process
         self.port = port
         self.url = url
+        self.playback: dict[str, Any] = {}
+        self.playback_sample: tuple[float, float, str, bool] | None = None
 
     def alive(self) -> bool:
         return self.process.poll() is None
@@ -142,6 +144,7 @@ class YouTubeWorker(WorkerBase):
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
+        self._disabled_profiles: set[str] = set()
         self.current_stream: dict[str, Any] | None = None
         self.started_at: datetime | None = None
         self.last_browser_status = "未启动"
@@ -196,9 +199,13 @@ class YouTubeWorker(WorkerBase):
         return config
 
     def _state(self) -> dict[str, Any]:
+        captured_at = time.monotonic_ns()
         with self._lock:
             sessions = [
-                {"profile": profile, "running": session.alive(), "url": session.url, "debugPort": session.port}
+                {"profile": profile, "running": session.alive(), "url": session.url, "debugPort": session.port,
+                 "playbackState": session.playback.get("state", "unconfirmed"),
+                 "playing": session.alive() and session.playback.get("state") == "playing" and
+                    time.monotonic() - session.playback.get("checkedAt", 0) <= 15}
                 for profile, session in self.sessions.items()
             ]
         try:
@@ -206,8 +213,12 @@ class YouTubeWorker(WorkerBase):
         except (FileNotFoundError, OSError):
             detected_browser_path = ""
         return {
+            "_snapshotStarted": captured_at,
             "running": self.running,
-            "status": "正在观看" if self.current_stream and self.running else ("正在检测" if self.running else "已停止"),
+            "status": ("正在观看（已确认播放）" if self.current_stream and self.running and any(s["playing"] for s in sessions)
+                       else "等待播放确认" if self.current_stream and self.running and any(s["running"] for s in sessions)
+                       else "等待观看账号" if self.current_stream and self.running
+                       else "正在检测" if self.running else "已停止"),
             "stream": self.current_stream,
             "browserStatus": self.last_browser_status,
             "detectedBrowserPath": detected_browser_path,
@@ -249,6 +260,8 @@ class YouTubeWorker(WorkerBase):
         self.require_runtime()
         self._validate_runtime_dependencies()
         self.config = self._load_config()
+        with self._lock:
+            self._disabled_profiles.difference_update(self.config["profiles"])
         if self.config["mode"] == "manual":
             normalize_url(self.config.get("manual_url", ""))
         self.running = True
@@ -285,7 +298,10 @@ class YouTubeWorker(WorkerBase):
         thread = self._thread
         if thread and thread is not threading.current_thread():
             thread.join(timeout=8)
-        self._thread = None
+        if thread is None or not thread.is_alive():
+            self._thread = None
+        else:
+            event("notice", {"message": "YouTube 扫描正在结束，完成清理前不会启动新的观看线程。"})
         self._close_all_browsers()
         self.current_stream = None
         self.last_browser_status = "已停止"
@@ -303,6 +319,8 @@ class YouTubeWorker(WorkerBase):
 
     def logout(self, payload: dict[str, Any]) -> dict[str, Any]:
         name = normalize_profile(payload.get("profile", ""))
+        with self._lock:
+            self._disabled_profiles.add(name)
         self._close_profile(name)
         return {"profile": name, "message": "已关闭该观看账号的浏览器；登录数据仍保留。"}
 
@@ -351,6 +369,8 @@ class YouTubeWorker(WorkerBase):
 
     def delete_profile(self, payload: dict[str, Any]) -> dict[str, Any]:
         name = normalize_profile(payload.get("name", ""))
+        with self._lock:
+            self._disabled_profiles.add(name)
         self._close_profile(name)
         if name in self.config["profiles"]:
             self.config["profiles"].remove(name)
@@ -363,6 +383,8 @@ class YouTubeWorker(WorkerBase):
 
     def open_login(self, payload: dict[str, Any]) -> dict[str, Any]:
         name = normalize_profile(payload.get("profile") or self.config["profiles"][0])
+        with self._lock:
+            self._disabled_profiles.discard(name)
         session = self._launch(name, "https://www.youtube.com/", login=True)
         self.logger.info("浏览器登录窗口已打开")
         return {"profile": name, "pid": session.process.pid, "profilePath": str(self.profiles_dir / name)}
@@ -408,12 +430,15 @@ class YouTubeWorker(WorkerBase):
         return self._history_snapshot()
 
     def clear_history(self, payload: dict[str, Any]) -> dict[str, Any]:
-        self.history = {"records": {}}
-        atomic_write_json(self.history_path, self.history)
+        with self._lock:
+            self.history = {"records": {}}
+            atomic_write_json(self.history_path, self.history)
         return self._history_snapshot()
 
     def on_proxy_changed(self) -> None:
-        if self.running and any(session.alive() for session in self.sessions.values()):
+        with self._lock:
+            watching = self.running and any(session.alive() for session in self.sessions.values())
+        if watching:
             event("notice", {"message": "代理设置将在下次重新启动观看窗口后生效。"})
 
     def _watch_loop(self) -> None:
@@ -424,19 +449,33 @@ class YouTubeWorker(WorkerBase):
                 )
                 self.logger.info("正在检查 %d 个已启用频道", enabled_channels)
                 stream = self._detect_stream()
+                if self._stop.is_set():
+                    break
                 if stream:
                     self.current_stream = stream
                     for profile in list(self.config["profiles"]):
                         if self._stop.is_set():
                             break
+                        with self._lock:
+                            if profile in self._disabled_profiles:
+                                continue
                         self._ensure_session(profile, stream["url"])
                     stream_key = str(stream.get("videoId") or stream.get("url", ""))
+                    with self._lock:
+                        watching = sum(session.alive() for session in self.sessions.values())
+                    if self._stop.is_set():
+                        break
+                    if not watching:
+                        self.last_browser_status = "观看账号已停止"
+                        self.status("等待观看账号", "已发现直播，所有观看账号当前已停止")
+                        self._stop.wait(self.config["check_interval"])
+                        continue
                     if stream_key != self._last_reported_stream_key:
                         self.logger.info("发现直播：%s", stream.get("channel") or stream.get("title", "YouTube"))
                         self.logger.info("开始观看：%s", stream.get("title", "YouTube 直播"))
                         self._last_reported_stream_key = stream_key
                     self.last_browser_status = "浏览器运行中"
-                    self.status("正在观看", f"{stream.get('channel', '')} · {len(self.sessions)} 个观看账号")
+                    self.status("等待播放确认", f"{stream.get('channel', '')} · 浏览器已启动")
                     event("stream", stream)
                     self._sample_until_next_check(stream)
                 else:
@@ -457,11 +496,17 @@ class YouTubeWorker(WorkerBase):
             self.status("后台组件异常", "Python SSL 组件无法加载，无法访问 YouTube。")
             self._report_runtime_error(exc)
         except Exception as exc:
+            if self._stop.is_set():
+                return
             self.logger.exception("YouTube 观看服务运行异常")
             self.running = False
+            self._stop.set()
             message = "YouTube 检测失败，请检查网络或浏览器设置"
             self.status("运行异常", message)
             event("error", {"message": message})
+        finally:
+            if self._stop.is_set():
+                self._close_all_browsers()
 
     def _detect_stream(self) -> dict[str, Any] | None:
         self._last_scan_failed = False
@@ -591,13 +636,47 @@ class YouTubeWorker(WorkerBase):
         while not self._stop.is_set() and time.monotonic() < deadline:
             for profile in list(self.config["profiles"]):
                 session = self._ensure_session(profile, stream["url"])
-                state = self._video_state(session, stream.get("videoId", ""))
-                if state and state.get("playing"):
-                    self._record_watch(profile, stream, 5.0)
-                elif state and state.get("paused"):
+                if session is None:
+                    continue
+                state = self._sample_playback(session, stream)
+                if state and state.get("paused") and not state.get("ended"):
                     self._resume_video(session)
-                    event("playback_recovered", {"profile": profile, "url": stream["url"]})
+                    # play() is a request, not confirmation that playback resumed.
+                    event("playback_resume_requested", {"profile": profile, "url": stream["url"]})
+            snapshot = self._state()
+            self.last_browser_status = "已确认播放，本地时长累计中" if any(s["playing"] for s in snapshot["sessions"]) else "浏览器已启动，播放未确认或已暂停"
+            self.status(snapshot["status"], self.last_browser_status)
             self._stop.wait(5)
+
+    def _sample_playback(self, session: BrowserSession, stream: dict[str, Any]) -> dict[str, Any] | None:
+        state = self._video_state(session, stream.get("videoId", ""))
+        now = time.monotonic()
+        previous = session.playback_sample
+        seconds = 0.0
+        if state and isinstance(state.get("currentTime"), (int, float)):
+            media = float(state["currentTime"])
+            url = str(state.get("url", ""))
+            playing = bool(state.get("playing")) and not bool(state.get("adPlaying"))
+            if previous and previous[2] == url and previous[3] and playing:
+                elapsed, advanced = now - previous[0], media - previous[1]
+                if 0 < elapsed <= 15 and advanced > 0.05:
+                    seconds = min(elapsed, advanced)
+            session.playback_sample = (now, media, url, playing)
+            status = "playing" if seconds > 0 else "ended" if state.get("ended") else "paused" if state.get("paused") else "buffering"
+        else:
+            session.playback_sample = None
+            status = "unavailable"
+        previous_status = session.playback.get("state")
+        session.playback = {"state": status, "checkedAt": now}
+        with self._lock:
+            if (previous_status != status and self.running and not self._stop.is_set()
+                    and self.sessions.get(session.profile) is session):
+                event("playback", {"profile": session.profile, "playing": status == "playing",
+                                   "playbackState": status, "url": stream["url"]})
+        if seconds > 0:
+            self._record_watch(session.profile, stream, seconds)
+        self.last_browser_status = "已确认播放，本地时长累计中" if status == "playing" else "浏览器已启动，播放未确认或已暂停"
+        return state
 
     def _browser_binary(self) -> Path:
         configured = str(self.config.get("browser_path", "")).strip()
@@ -623,6 +702,14 @@ class YouTubeWorker(WorkerBase):
         raise FileNotFoundError("未找到 Chrome / Brave，请在设置中指定浏览器路径。")
 
     def _launch(self, profile: str, url: str, login: bool = False) -> BrowserSession:
+        with self._lock:
+            if profile in self._disabled_profiles:
+                raise RuntimeError("该观看账号已停止")
+            return self._launch_locked(profile, url, login)
+
+    def _launch_locked(self, profile: str, url: str, login: bool = False) -> BrowserSession:
+        if not login and self._stop.is_set():
+            raise RuntimeError("YouTube 观看已停止")
         self._close_profile(profile)
         binary = self._browser_binary()
         profile_dir = (self.profiles_dir / normalize_profile(profile)).resolve()
@@ -645,6 +732,9 @@ class YouTubeWorker(WorkerBase):
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         process = subprocess.Popen(args, creationflags=flags)
         session = BrowserSession(profile, process, port, url)
+        if not login and self._stop.is_set():
+            self._close_session(session)
+            raise RuntimeError("YouTube 观看已停止")
         with self._lock:
             self.sessions[profile] = session
         self.last_browser_status = f"{profile} 已启动"
@@ -653,6 +743,12 @@ class YouTubeWorker(WorkerBase):
 
     def _ensure_session(self, profile: str, url: str) -> BrowserSession:
         with self._lock:
+            return self._ensure_session_locked(profile, url)
+
+    def _ensure_session_locked(self, profile: str, url: str) -> BrowserSession | None:
+        with self._lock:
+            if profile in self._disabled_profiles:
+                return None
             session = self.sessions.get(profile)
         if session and session.alive():
             if session.url != url:
@@ -686,7 +782,7 @@ class YouTubeWorker(WorkerBase):
         tabs = [tab for tab in self._tabs(session) if "youtube.com" in str(tab.get("url", ""))]
         if not tabs:
             return None
-        expression = "(()=>{const v=document.querySelector('video');return v?{paused:v.paused,ended:v.ended,currentTime:v.currentTime,readyState:v.readyState,url:location.href}:null})()"
+        expression = "(()=>{const v=document.querySelector('video');return v?{paused:v.paused,ended:v.ended,currentTime:v.currentTime,readyState:v.readyState,adPlaying:!!document.querySelector('.ad-showing'),url:location.href}:null})()"
         result = self._evaluate(tabs[0].get("webSocketDebuggerUrl", ""), expression)
         if not isinstance(result, dict):
             return None
@@ -720,6 +816,12 @@ class YouTubeWorker(WorkerBase):
             return None
 
     def _record_watch(self, profile: str, stream: dict[str, Any], seconds: float) -> None:
+        with self._lock:
+            if self._stop.is_set() or not self.running or profile in self._disabled_profiles:
+                return
+            self._record_watch_locked(profile, stream, seconds)
+
+    def _record_watch_locked(self, profile: str, stream: dict[str, Any], seconds: float) -> None:
         now = datetime.now().astimezone()
         date = now.date().isoformat()
         key = stream.get("videoId") or video_id(stream["url"]) or stream["url"]
@@ -731,7 +833,8 @@ class YouTubeWorker(WorkerBase):
         row["watch_seconds"] = float(row.get("watch_seconds", 0.0)) + seconds
         row["last_watched_at"] = now.isoformat(timespec="seconds")
         atomic_write_json(self.history_path, self.history)
-        event("watch_time", {"profile": profile, "seconds": row["watch_seconds"], "todayTotal": self._history_snapshot()["todayTotal"]})
+        event("watch_time", {"profile": profile, "seconds": row["watch_seconds"], "todayTotal": self._history_snapshot()["todayTotal"],
+                             "record": {"date": date, "profile": profile, "videoId": key, **row}})
 
     def _history_snapshot(self) -> dict[str, Any]:
         today = datetime.now().astimezone().date()
@@ -758,16 +861,30 @@ class YouTubeWorker(WorkerBase):
     def _close_profile(self, profile: str) -> None:
         with self._lock:
             session = self.sessions.pop(profile, None)
+        self._close_session(session)
+
+    def _close_session(self, session: BrowserSession | None) -> None:
         if not session or not session.alive():
             return
         try:
-            session.process.terminate()
+            # Chromium has several children. Closing only the parent PID can
+            # orphan renderers; first ask this isolated profile's browser to exit.
+            import websocket
+            version = self._direct_session().get(f"http://127.0.0.1:{session.port}/json/version", timeout=2).json()
+            with websocket.create_connection(version["webSocketDebuggerUrl"], timeout=2,
+                                             http_proxy_host=None, http_no_proxy=["127.0.0.1", "localhost"]) as ws:
+                ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
             session.process.wait(timeout=5)
         except Exception:
             try:
-                session.process.kill()
+                if os.name == "nt" and session.process.poll() is None:
+                    subprocess.run(["taskkill", "/PID", str(session.process.pid), "/T", "/F"],
+                                   capture_output=True, timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                elif session.process.poll() is None:
+                    session.process.kill()
+                session.process.wait(timeout=3)
             except Exception:
-                pass
+                self.logger.warning("YouTube 浏览器清理未完成；请关闭该观看账号的浏览器窗口。")
 
     def _close_all_browsers(self) -> None:
         with self._lock:

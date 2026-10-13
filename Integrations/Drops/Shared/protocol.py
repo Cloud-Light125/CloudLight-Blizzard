@@ -5,10 +5,12 @@ import importlib
 import json
 import logging
 import logging.handlers
+import queue
 import os
 import re
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable
@@ -22,11 +24,12 @@ REQUIRED_COMMANDS = {
 }
 _WRITE_LOCK = threading.Lock()
 _OUTPUT_CLOSED = False
+_SEQUENCE = 0
 _SECRET = re.compile(
-    r'''(?i)(["']?(?:authorization|authticket|bbsticket|userticket|oauth(?:[_ -]?token)?|access[_ -]?token|refresh[_ -]?token|password|passwd|cookie|set-cookie|SESSDATA|bili_jct|DedeUserID(?:__ckMd5)?|buvid3|buvid4|b_nut|sid|LIVE_BUVID|csrf(?:_token)?)["']?\s*[:=]\s*["']?)([^"'\s,;}\]]+)'''
+    r'''(?i)(["']?(?:authorization|authticket|bbsticket|userticket|oauth(?:[_ -]?token)?|access[_ -]?token|refresh[_ -]?token|device[_ -]?code|password|passwd|cookie|set-cookie|SESSDATA|bili_jct|DedeUserID(?:__ckMd5)?|buvid3|buvid4|b_nut|sid|LIVE_BUVID|csrf(?:_token)?)["']?\s*[:=]\s*["']?)([^"'\s,;}\]]+)'''
 )
 _BEARER = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+\-/=]+")
-_SECRET_QUERY = re.compile(r"(?i)([?&](?:access_token|refresh_token|oauth_token|token|auth|csrf|csrf_token|SESSDATA|bili_jct|DedeUserID|DedeUserID__ckMd5)=)[^&#\s]+")
+_SECRET_QUERY = re.compile(r"(?i)([?&](?:access_token|refresh_token|oauth_token|token|sig|signature|auth|csrf|csrf_token|SESSDATA|bili_jct|DedeUserID|DedeUserID__ckMd5)=)[^&#\s]+")
 _URL_CREDENTIALS = re.compile(r"(?i)(https?://)[^/\s:@]+:[^@/\s]+@")
 
 
@@ -114,13 +117,17 @@ def redact(value: object) -> str:
 
 
 def emit(message: dict[str, Any]) -> None:
-    global _OUTPUT_CLOSED
+    global _OUTPUT_CLOSED, _SEQUENCE
     if _OUTPUT_CLOSED:
         return
-    encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
     with _WRITE_LOCK:
         if _OUTPUT_CLOSED:
             return
+        _SEQUENCE += 1
+        envelope = dict(message)
+        envelope["sequence"] = _SEQUENCE
+        envelope["_emittedAt"] = time.monotonic_ns()
+        encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
         try:
             sys.stdout.write(encoded + "\n")
             sys.stdout.flush()
@@ -222,6 +229,14 @@ class WorkerBase:
         self.logger = configure_logging(self.log_file)
         self.running = False
         self.shutdown_requested = False
+        self._control_lock = threading.Lock()
+        self._active_command = ""
+        self._active_request_id = ""
+        self._active_payload: dict[str, Any] = {}
+        self._dispatch_thread = None
+        self._active_read_future = None
+        self._read_interrupted = False
+        self._controls_pending = 0
         self.runtime_error: RuntimeDependencyError | None = None
         self._reported_runtime_errors: set[str] = set()
         self.proxy = {"enableProxy": False, "proxyUrl": "", "fallbackDirect": False}
@@ -240,6 +255,8 @@ class WorkerBase:
             "get_logs": self.get_logs,
             "set_proxy": self.set_proxy,
             "ssl_check": self.ssl_check,
+            "provenance_check": self.provenance_check,
+            "network_check": self.network_check,
             "shutdown": self.shutdown,
         }
         if self.needs_https:
@@ -311,6 +328,24 @@ class WorkerBase:
             self._report_runtime_error(exc)
             raise
 
+    def provenance_check(self, payload: dict[str, Any]) -> dict[str, Any]:
+        root = Path(getattr(sys, "_MEIPASS", ""))
+        manifest = read_json(root / "build-manifest.json", {}) if getattr(sys, "frozen", False) else {}
+        result = {"frozen": bool(getattr(sys, "frozen", False)),
+                  "commit": manifest.get("commit"), "dirty": manifest.get("dirty"),
+                  "adapterSha256": manifest.get("adapterSources", {}).get("sha256"),
+                  "purpose": manifest.get("purpose"), "protocol": PROTOCOL_VERSION}
+        if self.platform == "soop" and manifest.get("soopCore"):
+            from Shared.build_provenance import sources
+            actual = sources(root / "core")
+            expected = manifest["soopCore"]
+            result["core"] = {"commit": expected["commit"], "dirty": expected["dirty"],
+                              "sha256": actual["sha256"], "expectedSha256": expected["sha256"],
+                              "matches": actual["sha256"] == expected["sha256"],
+                              "capabilities": expected["capabilities"], "capabilityVersion": expected["capabilityVersion"],
+                              "redistributionAuthorized": expected["redistributionAuthorized"]}
+        return result
+
     def status(self, status: str, summary: str = "") -> None:
         event("status", {"status": status, "summary": summary, "running": self.running})
 
@@ -327,7 +362,67 @@ class WorkerBase:
         }
 
     def load_state(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return {"running": self.running, "proxy": self.proxy, "runtime": self.runtime_state()}
+        return {"_snapshotStarted": time.monotonic_ns(), "running": self.running, "proxy": self.proxy, "runtime": self.runtime_state()}
+
+    def network_check(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Probe official endpoints without credentials using the configured route."""
+        import ssl
+        import socket
+        endpoints = {
+            "twitch": ["https://id.twitch.tv/oauth2/validate", "https://gql.twitch.tv/gql", "https://www.twitch.tv"],
+            "soop": ["https://login.sooplive.co.kr", "https://drops.sooplive.com", "https://exlogcollector.sooplive.com/gather"],
+            "youtube": ["https://www.youtube.com"],
+            "bilibili": ["https://passport.bilibili.com", "https://api.live.bilibili.com"],
+        }
+        proxy = self.proxy["proxyUrl"] if self.proxy["enableProxy"] else ""
+        context = ssl.create_default_context()
+        results = []
+        for url in endpoints.get(self.platform, []):
+            host = urlsplit(url).hostname
+            item = {"host": host, "route": "proxy" if proxy else "direct", "reachable": False}
+            # This is local DNS only. A CONNECT proxy may resolve independently.
+            if not proxy:
+                try:
+                    item["localDns"] = sorted({entry[4][0] for entry in socket.getaddrinfo(host, 443)})
+                except OSError:
+                    item["dnsError"] = True
+            routes = [proxy]
+            if proxy and self.proxy["fallbackDirect"]:
+                routes.append("")
+            for route in routes:
+                item["route"] = "proxy" if route else "direct"
+                try:
+                    if self.platform == "bilibili":
+                        import httpx
+                        with httpx.Client(proxy=route or None, trust_env=False, verify=context, timeout=8) as client:
+                            status = client.get(url).status_code
+                    elif self.platform == "youtube":
+                        import requests
+                        with requests.Session() as client:
+                            client.trust_env = False
+                            response = client.get(url, proxies={"https": route, "http": route} if route else {}, timeout=8)
+                            status = response.status_code
+                    else:
+                        import asyncio
+                        import aiohttp
+                        async def check():
+                            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), trust_env=False) as client:
+                                async with client.get(url, proxy=route or None, ssl=context) as response:
+                                    return response.status
+                        status = asyncio.run(check())
+                    # 401/403/405 proves HTTPS connectivity, not authentication.
+                    item.update(reachable=True, status=status, stage="http")
+                    if status in {401, 403, 405, 412, 429}:
+                        item["statusRemark"] = {401: "接口需要登录（探测未携带凭据）", 403: "接口拒绝请求",
+                                                405: "接口不接受 GET 探测", 412: "接口拒绝请求或限制访问",
+                                                429: "接口限流"}[status]
+                except Exception as exc:
+                    item.update(errorType=type(exc).__name__, detail=redact(exc), stage="connect_or_tls")
+                    continue
+                break
+            results.append(item)
+        return {"results": results, "tlsVerification": True, "authenticationTested": False,
+                "ok": all(item["reachable"] and item.get("status", 0) not in {403, 412, 429} and item.get("status", 0) < 500 for item in results)}
 
     def start(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.require_runtime()
@@ -391,7 +486,9 @@ class WorkerBase:
     def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         request_id = str(request.get("id", ""))
         command = str(request.get("command", ""))
-        payload = request.get("payload") or {}
+        payload = request.get("payload")
+        if payload is None:
+            payload = {}
         if not request_id:
             raise ValueError("请求缺少 id")
         if not isinstance(payload, dict):
@@ -399,15 +496,93 @@ class WorkerBase:
         handler = self.commands.get(command)
         if handler is None:
             raise ValueError(f"未知命令: {command}")
-        result = handler(payload)
+        with self._control_lock:
+            self._active_command = command
+            self._active_request_id = request_id
+            self._active_payload = payload
+            self._dispatch_thread = threading.get_ident()
+            if command in {"stop", "stop_account", "shutdown"}:
+                self._controls_pending = max(0, self._controls_pending - 1)
+            self._read_interrupted = command == "refresh" and self._controls_pending > 0
+        try:
+            result = handler(payload)
+        finally:
+            with self._control_lock:
+                self._active_command = ""
+                self._active_request_id = ""
+                self._active_payload = {}
+                self._dispatch_thread = None
+                self._active_read_future = None
         return {"id": request_id, "ok": True, "result": result if result is not None else {}}
+
+    def wait_future(self, future: Any, timeout: float) -> Any:
+        if not hasattr(self, "_control_lock"):
+            return future.result(timeout=timeout)
+        tracked = False
+        with self._control_lock:
+            if self._active_command == "refresh" and self._dispatch_thread == threading.get_ident():
+                self._active_read_future = future
+                tracked = True
+                if self._read_interrupted:
+                    future.cancel()
+        try:
+            return future.result(timeout=timeout)
+        finally:
+            if tracked:
+                with self._control_lock:
+                    if self._active_read_future is future:
+                        self._active_read_future = None
+
+    def _interrupt_refresh_for_control(self) -> None:
+        with self._control_lock:
+            self._controls_pending += 1
+            if self._active_command != "refresh":
+                return
+            self._read_interrupted = True
+            future = self._active_read_future
+        if future is not None:
+            future.cancel()
 
     def run(self) -> int:
         if self.runtime_error is not None:
             self.status("后台组件异常", self.runtime_error.public_message)
         else:
             self.status("就绪")
-        for line in sys.stdin:
+        # Keep reading control commands during a blocking read-only refresh.
+        # Business handlers still execute on one thread, in order. Only the
+        # active refresh coroutine is cancelled; claim operations are untouched.
+        inbox = queue.Queue()
+        def read_input():
+            for line in sys.stdin:
+                try:
+                    request = parse_protocol_request(line)
+                    command = request.get("command")
+                    if command == "cancel_read" and str(request.get("id", "")) and isinstance(request.get("payload"), dict):
+                        # Reader-side, targeted cancellation never touches claims,
+                        # starts/stops, or a newer request with another identity.
+                        with self._control_lock:
+                            matched = (self._active_command == "refresh" and
+                                       self._active_request_id == request['payload'].get('requestId'))
+                            future = self._active_read_future if matched else None
+                            if matched:
+                                self._read_interrupted = True
+                        if future is not None:
+                            future.cancel()
+                        emit({'id': str(request['id']), 'ok': True, 'result': {'cancelled': matched}})
+                        continue
+                    if (command in {"stop", "stop_account", "shutdown"}
+                            and command in self.commands and str(request.get("id", ""))
+                            and (request.get("payload") is None or isinstance(request.get("payload"), dict))):
+                        self._interrupt_refresh_for_control()
+                except (ValueError, TypeError):
+                    pass
+                inbox.put(line)
+            inbox.put(None)
+        threading.Thread(target=read_input, daemon=True, name="drops-control-input").start()
+        while True:
+            line = inbox.get()
+            if line is None:
+                break
             request_id = ""
             try:
                 request = parse_protocol_request(line)

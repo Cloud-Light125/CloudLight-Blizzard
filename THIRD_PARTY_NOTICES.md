@@ -9,6 +9,7 @@ CloudLight Blizzard is licensed separately under GNU GPLv3. The following notice
 - Integrated NoAutoClaim source commit: `3071a8a43488da9dbf06a6e9ca0e4057a5ad47cf`
 - NoAutoClaim upstream base: `3aec843bbb91a7d00f7bd7784e92bd97e3ee8a5f`
 - Twitch API/GQL compatibility synchronized through upstream commit: `22d0c6134f9291d1e904012c465504a22bd3f97c`
+- Twitch playlist watch behavior synchronized selectively from upstream commit: `f693b0ca41301ac2282f3978713479efebe0490e` (all playlist segments, 20-second interval); CloudLight OAuth and NoAutoClaim customizations retained.
 - Original author: DevilXD
 - License: MIT License
 
@@ -24,6 +25,28 @@ Copyright (c) 2024 DevilXD
 - License status checked 2026-08-20: no explicit license was found in the CloudLight repository or its direct upstream.
 
 Attribution records provenance only; it does not grant or imply redistribution rights. CloudLight Blizzard does not relicense this third-party source as GPLv3 or claim it as original CloudLight Blizzard code. The adapter is kept separate and release builds must not automatically bundle unlicensed upstream source without confirmed permission or a valid clean-room implementation.
+
+The Drops build now records the actual external Core path, Git commit, worktree
+state, runtime source SHA256, required capabilities and tool versions in
+`build-manifest.json`. The validated local-use baseline is commit
+`6050b8a35690b091996a1efedad4655b1b094cac`; this record does not constitute permission.
+`build.ps1` and ordinary `dotnet publish` default to Distribution and block a
+bundled SOOP Core. An explicitly selected Local build is for local use only.
+`-OmitUnlicensedSoopCore` builds the adapter without this Core in a separate
+artifacts directory; that adapter reports SOOP unavailable and cannot load
+an external Core into a frozen distribution. The feature remains in the UI.
+Full SOOP binary redistribution requires confirmation from the rights holders.
+
+On 2026-10-13 the publisher, Cloud-Light125 / cloudlight, identified the bundled
+SOOP Core source as their own and explicitly authorized packaging and public
+GitHub Release distribution. The declaration and exact permitted Core commit
+and source digest are recorded in
+`Integrations/Drops/soop/redistribution-authorization.json`. Distribution builds
+now require that declaration to match the actual Core, record its SHA256, and
+verify the resulting Workers. The earlier default restriction above describes
+builds without such authorization; Local and adapter-only builds remain
+available. This is the publisher's declaration, not a newly inferred MIT/GPL
+license for the direct upstream. Original source and upstream attribution remain.
 
 ## CloudLight Overwatch YouTube Watcher
 
@@ -60,7 +83,8 @@ kept under `Integrations/Drops/bilibili/licenses/` and are published under
 
 The YouTube Worker currently pins Requests 2.34.2, yt-dlp 2026.7.4 and
 websocket-client 1.9.0. SOOP and Twitch use the version ranges declared in
-their requirements files. Each component remains subject to its own published
+their requirements files, with the validated build versions additionally fixed
+in `Integrations/Drops/build-constraints.txt`. Each component remains subject to its own published
 license. CustomTkinter, PySide6 and the original Tkinter GUI are not required
 by the new Worker UI architecture.
 
