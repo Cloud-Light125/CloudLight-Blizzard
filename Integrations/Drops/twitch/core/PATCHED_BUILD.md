@@ -30,6 +30,20 @@ upstream 的 Tk GUI、Linux AppIndicator 与启动入口改动不属于 headless
 
 ## 补丁行为 / Patch behavior
 
+### 2026-11-15 兼容性维护
+
+- UA 定向同步 upstream `69a4ff9e1d76e84d4243ded21f6e48df46e170ec` 的
+  Web / Mobile Web / Smartbox Chrome 156 数据，并补齐 ANDROID_APP `31.8.0/3108006` 标识。
+  上游最新 `99d12fd` 的其余核心改动（浏览器隐式授权）未直接合并，保留已验证的 Smartbox Device Grant。
+- 采纳 `378697a3f35380e87b62b1e6059e18f6669a98b1` 的零增量刷新思路：
+  相同官方分钟值仍清除本地估计并重置计时器；负值单独钳制，避免重复减去增量。
+- 保留已验证的 playlist / segment HEAD 观看路径及 NoAutoClaim；没有改回 Spade。
+- 查询 hash 来源仍为上述 `22d0c61`。新版上游浏览器授权未整包移入：
+  本轮真实 Smartbox device 返回完整字段，既有 Session 恢复、官方 Inventory
+  与真实进度增长均可验证；浏览器授权的人工步骤没有被模拟成通过。
+
+详细边界与证据见仓库 `docs/maintenance-2026-11-14/REPORT.md`。
+
 补丁在设置界面加入“自动领取掉宝”开关，默认开启并持久化到原有设置文件。
 关闭后，程序不发送自动领取请求，并尝试跳过已经完成观看要求但尚未领取的掉宝。
 重新开启后，程序会在后续库存刷新时恢复原有领取流程。
@@ -79,3 +93,24 @@ credentials. Do not commit these runtime files to a public repository.
 The original project is developed by DevilXD and licensed under the MIT License.
 This repository is not an official release from Twitch, Amazon, or the upstream
 author. See [LICENSE](LICENSE).
+
+
+CloudLight source Worker 维护补充：Translator仅在English模板语义变化时写回；
+启动/契约测试不因Windows换行符差异重写未变化的资源，保持干净检出可验证。
+
+2026-11-15 Twitch配置维护：Settings使用独立settings_store，不改变utils.json_load的
+其它调用者。正式文件优先，严格JSON/字段验证；无效时验证.lkg/.bak/旧.new，保全原始
+字节后恢复。无可信副本则安全失败，仅显式确认才能备份并恢复默认，未知领取偏好为false。
+保存采用进程内/进程间锁、唯一临时文件、fsync、验证、原子替换、前一版本和LKG。
+乐观版本校验拒绝陈旧设置对象覆盖；新Worker对数据目录持有生命周期锁。旧版本不理解
+新锁，不能声称该锁能排除仍在运行的旧Worker；升级需正常退出旧程序。
+唯一.tmp是未提交证据，不自动晋升；旧固定.new仅在正式文件无效且自身严格有效时恢复。
+cookies.jar、OAuth、GQL、播放列表/分片传输、Chrome156/Android31.8.0均保留。
+
+2026-11-15网络维护：network_policy将请求尝试次数与ExponentialBackoff秒数上限分离。
+旧maximum=3会使steps停在2，不能用steps>=3终止请求；新的尝试计数严格最多3次。
+安全读取可Proxy→DirectFallback→Proxy，下一请求仍使用配置的路由。GQL只读操作
+按实际persisted operationName白名单识别；OAuth/Claim/通知变更不自动重放。
+407及证书错误不回退；完整TLS验证、trust_env=False；脱敏网络诊断仅记录host、
+安全路径、路由、异常类别、阶段、耗时、尝试，不记录请求头/参数/签名/正文。
+只有官方validate的明确invalid access token响应认定认证失效，无法确认的401保留Session。

@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text;
 using System.Threading;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
 using CloudLightBlizzard.Services;
@@ -10,6 +11,8 @@ namespace CloudLightBlizzard;
 
 public partial class App : Application
 {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetCurrentProcessExplicitAppUserModelID(string id);
     /// <summary>第二个实例用它唤起已运行的窗口。</summary>
     public const string ShowEventName = @"Local\CloudLight Blizzard.Show";
     internal static bool IsHeadlessSelfTest { get; private set; }
@@ -22,6 +25,24 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        if(e.Args.Length>=2&&e.Args[0]=="--ui-v2-selftest")
+        {
+            IsHeadlessSelfTest=true;ShutdownMode=ShutdownMode.OnExplicitShutdown;base.OnStartup(e);
+            Dispatcher.BeginInvoke(new Action(async()=>
+            {
+                try{Shutdown(await CloudLightBlizzard.Services.Visuals.UiV2SelfTest.RunAsync(e.Args[1]));}
+                catch{Shutdown(1);}
+            }));
+            return;
+        }
+        if (e.Args.Length >= 2 && e.Args[0] is "--ui-review" or "--ui-review-test")
+        {
+            IsHeadlessSelfTest = true;
+            base.OnStartup(e);
+            UiRedesignReview.Open(e.Args[1], e.Args[0] == "--ui-review-test",
+                int.TryParse(e.Args.ElementAtOrDefault(2), out var reviewScenario) ? reviewScenario : 0);
+            return;
+        }
         if (e.Args.Length == 2 && e.Args[0] == "--account-gate-probe")
         {
             try { using var lease = new AccountOperationGate(Path.GetFullPath(e.Args[1])).Enter(); Shutdown(0); }
@@ -29,6 +50,7 @@ public partial class App : Application
             return;
         }
         string? dropsAcceptanceRoot = null;
+#if CLOUDLIGHT_LIVE_AUDIT
         if (e.Args.Length >= 2 && e.Args[0] == "--drops-acceptance")
         {
             dropsAcceptanceRoot = Path.GetFullPath(e.Args[1]).TrimEnd(Path.DirectorySeparatorChar);
@@ -38,7 +60,9 @@ public partial class App : Application
                 dropsAcceptanceRoot.StartsWith(originalRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Drops 验收必须使用与原账号数据分离的目录。");
             AppPaths.UseSelfTestRoot(dropsAcceptanceRoot);
+            SetCurrentProcessExplicitAppUserModelID("CloudLightBlizzard.RealDropsAcceptance");
         }
+#endif
         if (e.Args.Length >= 2 && e.Args[0] == "--cloud-services-live-selftest")
         {
             IsHeadlessSelfTest = true;
@@ -73,7 +97,7 @@ public partial class App : Application
         {
             IsHeadlessSelfTest = true;
             base.OnStartup(e);
-            var exitCode = UiVisualTreeSelfTest.Run(e.Args[1]);
+            var exitCode = UiVisualTreeSelfTest.Run(e.Args[1], e.Args.ElementAtOrDefault(2) == "accounts");
             Environment.ExitCode = exitCode;
             Shutdown(exitCode);
             return;
@@ -166,7 +190,15 @@ public partial class App : Application
         var mainWindow = new global::CloudLightBlizzard.MainWindow(startHidden, logSession, settings: settings);
         if (dropsAcceptanceRoot is not null) mainWindow.Title += " · Drops 本地验收";
         MainWindow = mainWindow;
+#if CLOUDLIGHT_LIVE_AUDIT
+        if (dropsAcceptanceRoot is not null && e.Args.Contains("--drops-evidence"))
+            RealDropsEvidenceRecorder.Attach(mainWindow, Path.Combine(dropsAcceptanceRoot, "evidence"));
+#endif
         if (!startHidden) mainWindow.Show();
+#if CLOUDLIGHT_LIVE_AUDIT
+        if(dropsAcceptanceRoot is not null&&e.Args.Contains("--twitch-live-audit"))
+            Dispatcher.BeginInvoke(new Action(async()=>await TwitchLiveAudit.RunAsync(mainWindow,dropsAcceptanceRoot,e.Args.Contains("--approved-river-once"))));
+#endif
     }
 
     private static void RunSelfTest()

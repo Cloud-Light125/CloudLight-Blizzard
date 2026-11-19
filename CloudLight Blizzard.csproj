@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -12,10 +12,10 @@
     <RootNamespace>CloudLightBlizzard</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>2.1.10</Version>
-    <AssemblyVersion>2.1.10.0</AssemblyVersion>
-    <FileVersion>2.1.10.0</FileVersion>
-    <InformationalVersion>2.1.10</InformationalVersion>
+    <Version>3.0.0</Version>
+    <AssemblyVersion>3.0.0.0</AssemblyVersion>
+    <FileVersion>3.0.0.0</FileVersion>
+    <InformationalVersion>3.0.0</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Authors>CloudLight</Authors>
     <Company>CloudLight</Company>
@@ -36,6 +36,15 @@
     <BilibiliUiSchema Condition="'$(BilibiliUiSchema)' == ''">2</BilibiliUiSchema>
   </PropertyGroup>
 
+  <!-- Real-account acceptance is a separate configuration, never a Release flag. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'LiveAudit'">
+    <DefineConstants>$(DefineConstants);CLOUDLIGHT_LIVE_AUDIT</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(Configuration)' != 'LiveAudit'">
+    <Compile Remove="Services\Drops\TwitchLiveAudit.cs" />
+    <Compile Remove="Services\Drops\RealDropsEvidenceRecorder.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
@@ -44,22 +53,37 @@
   <ItemGroup>
     <AssemblyMetadata Include="BuildCommit" Value="$(BuildCommit)" />
     <AssemblyMetadata Include="BuildTimestamp" Value="$(BuildTimestamp)" />
+    <AssemblyMetadata Include="BaseCommit" Value="$(BaseCommit)" />
+    <AssemblyMetadata Include="WorkingTreeModified" Value="$(WorkingTreeModified)" />
+    <AssemblyMetadata Include="SourceManifestSha256" Value="$(SourceManifestSha256)" />
     <AssemblyMetadata Include="BilibiliUiSchema" Value="$(BilibiliUiSchema)" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.7" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.33" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
+    <PackageReference Include="System.Drawing.Common" Version="8.0.33" />
     <PackageReference Include="CommunityToolkit.WinUI.Notifications" Version="7.1.2" />
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Integrations\Drops\soop\game-catalog.official.json" LogicalName="SoopGameCatalog" />
     <Resource Include="Assets\app.ico" />
+    <Resource Include="Assets\app.png" />
+    <Resource Include="Assets\Brand\soop-official.ico" />
     <Compile Remove="test-output\**\*.cs" />
+    <Compile Remove="release\**\*.cs" />
+    <Page Remove="release\**\*.xaml" />
+    <None Remove="release\**\*" />
+    <EmbeddedResource Remove="release\**\*" />
   </ItemGroup>
 
   <ItemGroup>
     <Content Include="THIRD_PARTY_NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="Integrations\Drops\soop\redistribution-authorization.json">
+    <Content Include="Assets\Licenses\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest">
+      <Link>THIRD_PARTY_LICENSES\%(Filename)%(Extension)</Link>
+    </Content>
+    <Content Include="Integrations\Drops\soop\redistribution-authorization.json" Condition="'$(CLOUDLIGHT_CONFIRM_SOOP_DISTRIBUTION)' != '1'">
       <Link>THIRD_PARTY_LICENSES\SOOP-Redistribution-Authorization.json</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>

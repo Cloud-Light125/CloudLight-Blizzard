@@ -64,6 +64,49 @@ internal static class DropsReliabilitySelfTest
         Check(vm.Inventory.Count == 1, "采集较早但送达较晚的快照不能覆盖更新状态");
         vm.ApplyState(DropsPlatform.Soop, State(new { inventory = Array.Empty<object>(), _workerGeneration = 2L, _workerSequence = 1L }));
         Check(vm.Inventory.Count == 0, "新 Worker 的成功空背包可替换旧快照");
+        vm.ApplyState(DropsPlatform.Twitch, State(new { coreAvailable = false, coreErrorKind = "configuration",
+            coreError = "Twitch 配置异常 [InvalidJson]：settings.json。Session 未清除。",
+            configuration = new { state = "InvalidJson", canReset = true },
+            accounts = new[] { new { sessionSaved = true, loggedIn = false } }, running = false }));
+        Check(!vm.CanTwitchLogin && !vm.CanClearTwitchLogin && !vm.CanRefreshTwitch && !vm.IsTwitchCoreAvailable,
+            "Twitch 配置损坏阻止授权、清除登录、刷新和开始操作");
+        Check(vm.Twitch.Status == "Twitch 配置异常" && vm.Twitch.Summary.Contains("settings.json") &&
+              vm.TwitchConfigRepairVisibility == Visibility.Visible && vm.TwitchAuthState != "needs_login",
+            "Twitch 配置错误独立分类，提供受控恢复入口，不判定认证过期");
+        var blockedLogin = vm.RequestAsync(DropsPlatform.Twitch, "login");
+        Check(blockedLogin.IsFaulted && blockedLogin.Exception is not null,
+            "Twitch 未初始化时重复授权在 ViewModel 门禁终止，不创建新的 Worker");
+        vm.ApplyState(DropsPlatform.Twitch, State(new { coreAvailable = true, coreError = "", coreErrorKind = "",
+            configuration = new { state = "Valid", canReset = false }, accounts = Array.Empty<object>(),
+            authState = "logged_out", running = false }));
+        Check(vm.IsTwitchCoreAvailable && vm.CanTwitchLogin && vm.TwitchConfigRepairVisibility == Visibility.Collapsed,
+            "Twitch 配置恢复成功清除旧错误和修复入口，重新允许 Session 验证");
+        vm.BeginTwitchStart(false);
+        applyEvent.Invoke(vm, new object?[] { null, new WorkerEvent(DropsPlatform.Twitch,"connection_status",
+            State(new { phase="request_failed",detail="proxy_and_direct_failure" })) });
+        Check(!vm.IsTwitchLoginInProgress && vm.TwitchAuthState != "needs_login" && vm.Twitch.Status != "正在检查 Twitch 登录状态…",
+            "Twitch 网络终态退出等待状态，不误判 Session 失效");
+        vm.ApplyState(DropsPlatform.Twitch,State(new {authState="checking",accounts=Array.Empty<object>(),running=false}));
+        Check(vm.Twitch.Status != "正在检查 Twitch 登录状态…", "失败后采集到的checking快照不能掩盖网络终态");
+        applyEvent.Invoke(vm, new object?[] { null, new WorkerEvent(DropsPlatform.Twitch,"network_request",
+            State(new { host="id.twitch.tv",path="/oauth2/validate",route="Proxy",method="GET",stage="HTTP",http=200,attempt=1,elapsedMs=123 })) });
+        Check(vm.TwitchNetworkRouteText.Contains("id.twitch.tv") && vm.TwitchNetworkRouteText.Contains("Proxy") && vm.TwitchLastError.Length==0,
+            "Twitch 安全路由诊断可见，恢复后清除旧网络错误但不据HTTP200宣布登录");
+        applyEvent.Invoke(vm, new object?[] { null, new WorkerEvent(DropsPlatform.Twitch,"connection_status",
+            State(new { phase="proxy_auth_failed",detail="proxy_authentication_required" })) });
+        Check(vm.Twitch.Summary.Contains("407") && vm.TwitchAuthState != "needs_login", "Twitch 407为代理认证失败，保持Session不要求Twitch重新授权");
+        var diagnosticHost = new DropsHostService();
+        using (var diagnosticVm = new DropsViewModel(diagnosticHost))
+        {
+            applyEvent.Invoke(diagnosticVm, new object?[] { null, new WorkerEvent(DropsPlatform.Twitch,"network_request",
+                State(new { _workerGeneration=2,_workerSequence=2,host="id.twitch.tv",path="/oauth2/validate",route="Proxy",stage="HTTP",http=200 })) });
+            var latestRoute = diagnosticVm.TwitchNetworkRouteText;
+            applyEvent.Invoke(diagnosticVm, new object?[] { null, new WorkerEvent(DropsPlatform.Twitch,"network_request",
+                State(new { _workerGeneration=1,_workerSequence=3,host="obsolete.invalid",route="Direct",stage="TCP" })) });
+            Check(diagnosticVm.TwitchNetworkRouteText==latestRoute,"旧Generation网络失败事件不能覆盖新路由成功证据");
+        }
+        diagnosticHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        vm.BeginTwitchLogin();
         vm.SetTwitchAuthorization("https://www.twitch.tv.evil/activate", "TEST", false);
         Check(vm.TwitchAuthorizationVisibility == Visibility.Collapsed, "不可信授权网址不会显示验证码操作区");
         vm.SetTwitchAuthorization("https://www.twitch.tv/activate", "TEST", automatic: true);
@@ -247,6 +290,36 @@ internal static class DropsReliabilitySelfTest
             stream = new { videoId = "fixture-live", title = "测试直播" },
             sessions = new[] { new { profile = "fixture", running = true, playing = true, playbackState = "playing" } } }));
         Check(vm.YouTube.Status == "正在观看" && vm.Accounts[0].Status == "已确认播放", "YouTube 已确认播放事件正确投影到账号与页面状态");
+        vm.ApplyState(DropsPlatform.YouTube, State(new { running = true,
+            stream = new { videoId = "fixture-live", title = "测试直播" },
+            sessions = new[] { new { profile = "fixture", running = true, playing = false,
+                playbackState = "login_required", playbackMessage = "请手动登录；不会累计本地时长" } } }));
+        Check(vm.YouTube.Status == "YouTube 要求登录" && vm.Accounts[0].Status == "YouTube 要求登录" &&
+              vm.YouTube.Summary.Contains("不会累计"), "YouTube 官方登录限制经快照投影到账号卡、总状态和原因");
+        applyEvent.Invoke(vm, new object?[] { null, new WorkerEvent(DropsPlatform.YouTube, "playback", State(new {
+            profile = "fixture", playing = false, playbackState = "login_required", message = "请手动登录；不会累计本地时长" })) });
+        Check(vm.YouTube.Status == "YouTube 要求登录" && vm.Accounts[0].Status == "YouTube 要求登录",
+            "YouTube 登录限制增量事件不会被通用等待播放状态覆盖");
+        applyEvent.Invoke(vm, new object?[] { null, new WorkerEvent(DropsPlatform.YouTube, "stream", State(new {
+            videoId = "fixture-live", title = "测试直播" })) });
+        Check(vm.YouTube.Status == "YouTube 要求登录" && vm.YouTube.Summary.Contains("不会累计"),
+            "同一YouTube直播的周期发现事件保留官方登录限制");
+        applyEvent.Invoke(vm, new object?[] { null, new WorkerEvent(DropsPlatform.YouTube, "playback", State(new {
+            profile = "fixture", playing = true, playbackState = "playing" })) });
+        Check(vm.YouTube.Status == "正在观看" && vm.Accounts[0].Status == "已确认播放" &&
+              !vm.YouTube.Summary.Contains("手动登录"), "YouTube 媒体恢复后清除旧登录限制提示");
+        vm.ApplyState(DropsPlatform.YouTube, State(new { running = true,
+            stream = new { videoId = "fixture-live", title = "测试直播", url = "https://www.youtube.com/watch?v=fixture-live" },
+            sessions = new[] {
+                new { profile = "fixture", running = true, playing = true, playbackState = "playing" },
+                new { profile = "blocked", running = true, playing = false, playbackState = "login_required" } } }));
+        applyEvent.Invoke(vm, new object?[] { null, new WorkerEvent(DropsPlatform.YouTube, "stream", State(new {
+            videoId = "fixture-live", title = "测试直播", url = "https://www.youtube.com/watch?v=fixture-live" })) });
+        Check(vm.YouTube.Status == "正在观看" && vm.Accounts.Any(row => row.Status == "YouTube 要求登录"),
+            "YouTube 一个Profile被登录限制不覆盖另一个Profile已确认播放的总状态");
+        vm.ApplyState(DropsPlatform.YouTube, State(new { running = true,
+            stream = new { videoId = "fixture-live", title = "测试直播" },
+            sessions = new[] { new { profile = "fixture", running = true, playing = true, playbackState = "playing" } } }));
         applyEvent.Invoke(vm, new object?[] { null, new WorkerEvent(DropsPlatform.YouTube, "playback", State(new {
             profile = "fixture", playing = false, playbackState = "buffering" })) });
         applyEvent.Invoke(vm, new object?[] { null, new WorkerEvent(DropsPlatform.YouTube, "watch_time", State(new { seconds = 15,

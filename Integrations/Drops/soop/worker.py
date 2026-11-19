@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import CancelledError as FutureCancelledError, TimeoutError as FutureTimeoutError
 import dataclasses
+import copy
 import importlib
 import importlib.util
 import json
@@ -34,9 +35,12 @@ from Shared.protocol import (
     run_worker,
 )
 from credentials import read_credentials, write_credentials
+from watch_evidence import WatchEvidence, account_status_text
+from scheduling import LIVE_QUEUE_SETTINGS, QUEUE_DEFAULTS, decorate as decorate_campaign, validate as validate_queue, metadata as campaign_metadata, matches as campaign_matches
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {
+    **QUEUE_DEFAULTS,
     "settings_version": 5,
     "auto_claim_enabled": False,
     "low_bandwidth_mode": True,
@@ -369,12 +373,19 @@ class SoopWorker(WorkerBase):
         self.accounts_dir = self.data_dir / "accounts"
         self.accounts_dir.mkdir(parents=True, exist_ok=True)
         self.settings = read_json(self.settings_path, DEFAULT_SETTINGS)
+        validate_queue(self.settings)
         self._core_error = ""
         self._core: dict[str, Any] = {}
         self._manager: Any = None
         self._manager_stopping = False
         self._account_locks: dict[str, asyncio.Lock] = {}
+        from game_catalog import GameCatalog
+        self.evidence = WatchEvidence()
+        self._last_account_status = {}
+        self.game_catalog = GameCatalog(self.data_dir / 'game-catalog.json')
         self._states: dict[str, Any] = {}
+        self._queue_targets: dict[str, dict[str, Any]] = {}
+        self._queue_diagnostics: dict[str, dict[str, Any]] = {}
         self._state_changed = threading.Condition()
         self._progress_lock = threading.RLock()
         self._progress_observations: dict[tuple[str, str, str, str, int], _ProgressObservation] = {}
@@ -465,6 +476,10 @@ class SoopWorker(WorkerBase):
             auth.COOKIES_PATH = self.data_dir / "cookies.json"
             channel = importlib.import_module("cloudlight_soop_core.channel")
             drops = importlib.import_module("cloudlight_soop_core.drops")
+            from api_compat import install_drops_compat
+            install_drops_compat(drops, lambda raw: _claim_block_status(
+                _inventory_game_account_requirement(raw),
+                _game_account_link_state(_inventory_game_account_requirement(raw), raw)))
             multi = importlib.import_module("cloudlight_soop_core.multi_miner")
             miner = importlib.import_module("cloudlight_soop_core.miner")
             network = importlib.import_module("cloudlight_soop_core.network")
@@ -472,6 +487,8 @@ class SoopWorker(WorkerBase):
                 "config": config, "auth": auth, "channel": channel,
                 "drops": drops, "multi": multi, "miner": miner, "network": network,
             }
+            from scheduling import install
+            install(self, miner, multi, channel)
             root_logger = logging.getLogger()
             root_logger.setLevel(logging.INFO)
             if self.logger.handlers and self.logger.handlers[0] not in root_logger.handlers:
@@ -588,11 +605,12 @@ class SoopWorker(WorkerBase):
                 previous.set()
 
     def _publish_reauthentication_status(self, uid: str, status: str) -> None:
+        self.evidence.auth(uid, "awaiting_login" if "重新添加账号" in status else "verifying" if "正在" in status else "failed")
         state = self._state_snapshot().get(uid)
         if state is not None:
             state.running = False
             state.status = status
-            event("account_status", self._state_to_dict(state))
+            self._publish_account_status(state)
         self.status(status, uid)
 
     async def _reauthenticate_once(
@@ -653,6 +671,7 @@ class SoopWorker(WorkerBase):
         return self._account_locks.setdefault(uid, asyncio.Lock())
 
     async def _stop_account_session(self, manager: Any, uid: str) -> None:
+        self.evidence.stop(uid)
         async with self._account_lifecycle_lock(uid):
             await manager.stop_account_and_wait(uid)
 
@@ -750,6 +769,7 @@ class SoopWorker(WorkerBase):
                 self._publish_reauthentication_status(uid, f"自动重新登录失败，{interval} 秒后重试")
 
     def _handle_authentication_failure(self, uid: str, *, restart: bool) -> bool:
+        self.evidence.auth(uid, "expired")
         if self._manager_stopping or self.shutdown_requested:
             return False
         with self._reauth_guard:
@@ -1157,6 +1177,11 @@ class SoopWorker(WorkerBase):
         missions_for_channel = getattr(self._core.get("channel"), "missions_for_channel", None)
         if current_channel is None or not callable(missions_for_channel):
             return False
+        raw = getattr(mission, "raw", {}) or {}
+        if raw.get("giveCon"):
+            activity = next((e for e in getattr(state, "events", []) if str(e.drops_idx) == str(mission.drops_idx)), None)
+            rule = campaign_metadata({**raw, **(getattr(activity, "raw", {}) or {})}, str(mission.drops_idx))
+            return bool(getattr(mission, "is_event_active", False) and not self._mission_is_completed(mission) and campaign_matches(rule, current_channel))
         try:
             eligible = missions_for_channel(state.missions, current_channel)
         except Exception:
@@ -1552,43 +1577,38 @@ class SoopWorker(WorkerBase):
             row["progressDiagnostics"] = diagnostics
 
     def _normalize_priority_mission_id(self, *, fallback_if_missing: bool) -> bool:
-        """Keep a saved priority only while it remains selectable.
+        """Compatibility hook: keep the old ID; the UID queue handles fallback.
 
-        An upcoming incomplete mission is valid saved configuration even
-        though it is not an execution candidate yet.  A completed/ended
-        mission is never valid, and refreshes may clear a missing ID once the
-        complete snapshot is available.
+        Missing, future, completed and ended IDs remain saved user intent.
+        Explicit multiselection uses campaign_priorities; legacy mode retains
+        the original preferred mission before other eligible activities.
         """
-        selected = str(self.settings.get("priority_mission_id", "auto")).strip() or "auto"
-        if selected == "auto":
-            return False
-
-        tasks = [
-            task
-            for state in list(self._state_snapshot().values())
-            for task in self._tasks_for_state(state, include_ended=True)
-            if str(task.get("id", "")) == selected and not bool(task.get("eventOnly"))
-        ]
-        if not tasks and not fallback_if_missing:
-            return False
-        if any(is_actionable_task(task, allow_upcoming=True) for task in tasks):
-            return False
-
-        self.settings["priority_mission_id"] = "auto"
-        atomic_write_json(self.settings_path, self.settings)
-        return True
+        return False
 
     def _state_snapshot(self, uid: str = "") -> dict[str, Any]:
         with self._state_changed:
             return {uid: self._states[uid]} if uid and uid in self._states else ({} if uid else dict(self._states))
 
+    def _publish_account_status(self, state: Any) -> None:
+        payload = self._state_to_dict(state)
+        status_text = payload["watchStatusText"]
+        if self._last_account_status.get(state.uid) != status_text:
+            self._last_account_status[state.uid] = status_text
+            self.logger.info("SOOP 账号状态 · %s", " · ".join(
+                f"等待原因：{value}" if key == "waitReason" else value
+                for key, value in status_text.items() if value))
+        event("account_status", payload)
+
     def _state_callback(self, state: Any) -> None:
+        if not state.running:
+            self._queue_targets.pop(str(state.uid), None)
+            self._queue_diagnostics.pop(str(state.uid), None)
         self._observe_state_progress(state)
         with self._state_changed:
             self._states[state.uid] = state
             self._state_changed.notify_all()
         self._normalize_priority_mission_id(fallback_if_missing=False)
-        event("account_status", self._state_to_dict(state))
+        self._publish_account_status(state)
         active = sum(1 for item in list(self._state_snapshot().values()) if item.running)
         if state.uid == self._auto_start_uid:
             self.status("正在刷新掉宝信息…", "正在读取直播间、任务与奖励背包")
@@ -1633,7 +1653,7 @@ class SoopWorker(WorkerBase):
             ],
         }
         row.update(_source_time_fields(mission))
-        return normalize_task_status(row)
+        return decorate_campaign(normalize_task_status(row), raw, account_progress=True)
 
     @staticmethod
     def _event_to_dict(activity: Any) -> dict[str, Any]:
@@ -1660,7 +1680,7 @@ class SoopWorker(WorkerBase):
             "items": [],
         }
         row.update(_source_time_fields(activity))
-        return normalize_task_status(row)
+        return decorate_campaign(normalize_task_status(row), raw, account_progress=False)
 
     @staticmethod
     def _inventory_to_dict(item: Any) -> dict[str, Any]:
@@ -1710,7 +1730,11 @@ class SoopWorker(WorkerBase):
             return []
 
         rows: list[dict[str, Any]] = []
-        for mission in missions_for_channel(state.missions, current_channel):
+        for mission in state.missions:
+            if not self._mission_is_eligible_for_state(state, mission):
+                continue
+            if str((getattr(mission, "raw", {}) or {}).get("giveCon") or "") in {"draw", "none"}:
+                continue
             if self._mission_is_completed(mission):
                 continue
             item = mission.active_item()
@@ -1779,8 +1803,9 @@ class SoopWorker(WorkerBase):
             mission_row = self._mission_to_dict(mission)
             self._decorate_mission_progress(str(state.uid), mission, mission_row, state)
             mission_rows.append(mission_row)
-        return {
+        account = {
             "uid": state.uid, "running": state.running, "status": state.status,
+            **self.evidence.snapshot(str(state.uid)),
             "primary": state.uid == str(self.settings.get("primary_account_uid", "")),
             "channelId": state.channel_id, "channelName": state.channel_nick, "broadcastNo": state.broad_no,
             "connectionHealthy": state.connection_healthy, "bridgeConnected": state.bridge_connected,
@@ -1793,8 +1818,19 @@ class SoopWorker(WorkerBase):
             "networkDownloadBps": getattr(state, "network_download_bps", 0.0),
             "networkEstimated": bool(getattr(state, "network_estimated", True)),
             "bridgeLastActivitySeconds": getattr(state, "bridge_last_activity_seconds", None),
-            "settings": {"priority_mission_id": str(self.settings.get("priority_mission_id", "auto"))},
+            "settings": self._effective_settings(),
+            "queueTarget": dict(self._queue_targets.get(str(state.uid), {})) if state.running and self._queue_targets.get(str(state.uid), {}).get("channelId") == state.channel_id else {},
+            "queueDiagnostics": self._queue_diagnostics.get(str(state.uid), {}) if state.running else {},
+            "campaigns": [self.game_catalog.decorate(row) for row in self._tasks_for_state(state, include_ended=True)],
             "currentProgress": self._current_progress_for_state(state),
+            "officialProgress": [
+                {"account": str(state.uid), "id": str(mission["id"]) + "/" + str(index),
+                 "campaignId": str(mission["id"]), "reward": item.get("name", ""),
+                 "currentMinutes": item["viewMinutes"], "requiredMinutes": item.get("requiredMinutes", 0)}
+                for mission in mission_rows if mission.get("officialProgressAvailable")
+                for index, item in enumerate(mission.get("items", []))
+                if isinstance(item.get("viewMinutes"), (int, float))
+            ],
             "progressDiagnostics": self._progress_diagnostics_for_state(state),
             "lastConfirmedAt": str(refresh_diagnostic.get("lastConfirmedAt", "") or ""),
             "refreshDiagnostic": refresh_diagnostic,
@@ -1815,9 +1851,12 @@ class SoopWorker(WorkerBase):
                 for channel in state.available_channels
             ],
         }
+        account["watchStatusText"] = account_status_text(account)
+        return account
 
     def load_state(self, payload: dict[str, Any]) -> dict[str, Any]:
         captured_at = time.monotonic_ns()
+        states = self._state_snapshot()
         tasks = self.get_tasks({})
         return {
             "_snapshotStarted": captured_at,
@@ -1830,6 +1869,9 @@ class SoopWorker(WorkerBase):
             "displayTasks": tasks,
             "selectableTasks": [task for task in tasks if is_actionable_task(task, allow_upcoming=True)],
             "events": self.get_events({}),
+            "campaigns": [self.game_catalog.decorate(row) for state in states.values() for row in self._tasks_for_state(state, include_ended=True)],
+            "gameCatalog": dict(self.game_catalog.names),
+            "queueTargets": {uid: dict(target) for uid, target in list(self._queue_targets.items()) if uid in states and states[uid].running and states[uid].channel_id == target.get("channelId")},
             "inventory": self.get_inventory({}),
             "currentProgress": self.get_current_progress({}),
             "progressDiagnostics": self._all_progress_diagnostics(),
@@ -1854,17 +1896,34 @@ class SoopWorker(WorkerBase):
         if not isinstance(changes, dict):
             raise ValueError("settings 必须是对象")
         allowed = set(DEFAULT_SETTINGS) - {"proxy_enabled", "proxy_url", "proxy_fallback_direct"}
-        for key in allowed:
-            if key in changes:
-                self.settings[key] = changes[key]
-        self._validate_settings()
+        previous = copy.deepcopy(self.settings)
+        try:
+            for key in allowed:
+                if key in changes:
+                    self.settings[key] = copy.deepcopy(changes[key])
+            self._validate_settings()
+        except (TypeError, ValueError):
+            self.settings = previous
+            raise
         atomic_write_json(self.settings_path, self.settings)
         self._normalize_priority_mission_id(fallback_if_missing=False)
-        if self.running:
-            self._restart_manager()
+        changed = {key for key in allowed if previous.get(key) != self.settings.get(key)}
+        if self.running and changed:
+            if changed <= LIVE_QUEUE_SETTINGS and self._manager is not None and callable(getattr(self._manager, 'get_miner', None)):
+                self._loop.call_soon_threadsafe(self._request_queue_rescans, self._manager)
+            else:
+                self._restart_manager()
         return self._effective_settings()
 
+    def _request_queue_rescans(self, manager: Any) -> None:
+        if manager is self._manager and not self._manager_stopping:
+            for uid in manager.running_uids:
+                miner = manager.get_miner(uid)
+                if miner is not None:
+                    miner.request_queue_rescan()
+
     def _validate_settings(self) -> None:
+        validate_queue(self.settings)
         self.settings["settings_version"] = 5
         self.settings["primary_account_uid"] = str(self.settings.get("primary_account_uid", "")).strip()
         for name, minimum, maximum in (
@@ -1982,6 +2041,7 @@ class SoopWorker(WorkerBase):
                 # matching lastConfirmedAt diagnostic.
                 self._state_callback(state)
             except Exception as exc:
+                self.evidence.failure(uid, "官方读取失败", self._is_authentication_error(exc))
                 if self._is_authentication_error(exc):
                     self._handle_authentication_failure(uid, restart=is_running)
                 error = "刷新已因停止或请求超时取消，保留此前成功数据。" if self._read_interrupted else str(exc)
@@ -2078,7 +2138,12 @@ class SoopWorker(WorkerBase):
             raise ValueError("账号和密码不能为空")
         if not self._cancel_reauthentication(userid, wait=True):
             raise RuntimeError("SOOP 自动重登仍在结束中，请稍后重试。")
-        cookies = self._submit(self._core["auth"].login(userid, password, config=self._app_config()))
+        self.evidence.auth(userid, "verifying")
+        try:
+            cookies = self._submit(self._core["auth"].login(userid, password, config=self._app_config()))
+        except Exception:
+            self.evidence.auth(userid, "failed")
+            raise
         try:
             write_credentials(self._credentials_path(userid), userid, password)
         except Exception as exc:
@@ -2091,6 +2156,8 @@ class SoopWorker(WorkerBase):
             raise RuntimeError("登录成功，但无法使用 Windows DPAPI 安全保存凭据。") from exc
         self._allow_reauthentication(userid)
         self._reauth_last_attempt.pop(userid, None)
+        # Cookie persistence is not validation. The normal read-only refresh
+        # following login must complete before this UID is counted as verified.
         return {"userid": userid, "saved": bool(cookies), "credentialSaved": True}
 
     def logout(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2136,6 +2203,8 @@ class SoopWorker(WorkerBase):
 
         with self._state_changed:
             self._states.pop(uid, None)
+        self._queue_targets.pop(uid, None)
+        self._queue_diagnostics.pop(uid, None)
         self._clear_progress_cache(uid)
         if uid == str(self.settings.get("primary_account_uid", "")):
             self.settings["primary_account_uid"] = ""
@@ -2152,10 +2221,13 @@ class SoopWorker(WorkerBase):
         primary_uid = str(self.settings.get("primary_account_uid", ""))
         for uid in accounts:
             state = self._state_snapshot().get(uid)
-            result.append(self._state_to_dict(state) if state else {
-                "uid": uid, "running": False, "status": "已保存",
+            account = self._state_to_dict(state) if state else {
+                "uid": uid, "running": False, "status": "已保存", **self.evidence.snapshot(str(uid)),
                 "channelId": None, "channelName": None, "primary": uid == primary_uid,
-            })
+            }
+            if state is None:
+                account["watchStatusText"] = account_status_text(account)
+            result.append(account)
         return result
 
     def set_primary_account(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2267,6 +2339,7 @@ class SoopWorker(WorkerBase):
     def stop_account(self, payload: dict[str, Any]) -> dict[str, Any]:
         uid = str(payload.get("userid", payload.get("uid", ""))).strip()
         self._cancel_reauthentication(uid)
+        self.evidence.stop(uid)
         if self._manager is not None:
             self._submit(self._stop_account_session(self._manager, uid), timeout=20)
             self.running = bool(self._running_uids(self._manager))
@@ -2279,10 +2352,12 @@ class SoopWorker(WorkerBase):
 
     def _tasks_for_state(self, state: Any, *, include_ended: bool = False) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
+        mission_raw = {}
         for mission in state.missions:
             row = {"uid": state.uid, **self._mission_to_dict(mission)}
             self._decorate_mission_progress(str(state.uid), mission, row, state)
             rows.append(row)
+            mission_raw[str(mission.drops_idx)] = getattr(mission, "raw", {}) or {}
         by_id = {
             str(row["id"]): row for row in rows if str(row.get("id", ""))
         }
@@ -2334,9 +2409,14 @@ class SoopWorker(WorkerBase):
                 if name in activity_row:
                     existing[name] = activity_row[name]
             existing.update(normalize_task_status(existing))
+            # Metadata comes from the exact dropsIdx catalog join. Progress
+            # remains exclusively the current UID's mission response.
+            decorate_campaign(existing, {**mission_raw[activity_id], **activity_raw}, account_progress=True)
         # Keep fully completed missions in the display/history snapshot even
         # after the event window closes.  Other ended activities remain in the
         # Core state for diagnostics but are not current WPF tasks.
+        for row in rows:
+            self.game_catalog.decorate(row)
         if include_ended:
             return rows
         return [
@@ -2420,6 +2500,8 @@ class SoopWorker(WorkerBase):
                     (item for item in current if str(item.item_code_idx) == item_id),
                     None,
                 )
+                if current_item is None:
+                    return None, current, "not_claimable"
                 if current_item is not None:
                     raw = getattr(current_item, "raw", {}) or {}
                     requirement = _inventory_game_account_requirement(raw)
@@ -2427,6 +2509,9 @@ class SoopWorker(WorkerBase):
                     blocked = _claim_block_status(requirement, link_state)
                     if blocked is not None:
                         return None, current, blocked
+                    from api_compat import inventory_unavailable
+                    if inventory_unavailable(raw, _parse_soop_datetime):
+                        return None, current, "not_claimable"
                 result = await client.claim_and_verify(item_id, max_attempts=2)
                 try:
                     refreshed = await client.get_inventory(with_codes=True)
@@ -2450,6 +2535,8 @@ class SoopWorker(WorkerBase):
             self.logger.warning(
                 "[SOOP] 奖励需要游戏账号绑定，当前无法确认绑定状态，跳过领取 uid=%s", uid
             )
+            return {"id": item_id, "status": blocked, "success": False}
+        if blocked is not None:
             return {"id": item_id, "status": blocked, "success": False}
         assert result is not None
         status = result.status.value

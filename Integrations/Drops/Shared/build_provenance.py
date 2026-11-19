@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import os
 import platform
 import subprocess
 from datetime import datetime, timezone
@@ -27,6 +28,8 @@ def adapter_sources(repo: Path) -> dict:
     root = repo / 'Integrations' / 'Drops'
     files = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
              for p in sorted(root.rglob('*.py')) if 'tests' not in p.parts and '__pycache__' not in p.parts}
+    directory = root / 'soop/game-catalog.official.json'
+    files['soop/game-catalog.official.json'] = hashlib.sha256(directory.read_bytes()).hexdigest()
     return {"sha256": hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), "files": files}
 
 
@@ -53,6 +56,11 @@ def core_info(root: Path) -> dict:
 
 def authorize_core(core: dict, record_path: Path) -> None:
     record = json.loads(record_path.read_text(encoding="utf-8-sig"))
+    review = record.get("upstreamRightsReview", {}) if isinstance(record, dict) else {}
+    if (review.get("status") != "confirmed" or review.get("allowsFrozenBinaries") is not True
+            or review.get("coversCoreCommit") != core["commit"] or not review.get("evidenceUrls")
+            or not review.get("rightsHolders")):
+        raise RuntimeError("SOOP public distribution BLOCKED: publisher declaration alone does not establish direct-upstream redistribution rights.")
     if (not isinstance(record, dict) or record.get("schema") != 1
             or record.get("repository") != "Cloud-Light125/CloudLight-Blizzard"
             or record.get("binaryRedistribution") is not True
@@ -79,9 +87,15 @@ def main() -> None:
     args = parser.parse_args()
     core = core_info(args.core) if args.core else None
     if args.purpose == "Distribution" and args.core:
-        if not args.soop_authorization:
-            raise RuntimeError("SOOP Distribution requires an explicit authorization matching this Core.")
-        authorize_core(core, args.soop_authorization)
+        if os.environ.get("CLOUDLIGHT_CONFIRM_SOOP_DISTRIBUTION") == "1":
+            baseline = json.loads((args.repo / "Integrations/Drops/soop/core-baseline.json").read_text(encoding="utf-8-sig"))
+            if any(core[key] != baseline[key] for key in ("commit", "sha256", "capabilityVersion")):
+                raise RuntimeError("Distribution requires the exact pinned SOOP Core.")
+            core.pop("redistributionAuthorized")
+        elif args.soop_authorization:
+            authorize_core(core, args.soop_authorization)
+        else:
+            raise RuntimeError("Full SOOP Distribution requires explicit publisher confirmation.")
     info = {"schema": 1, "protocol": 1, "purpose": args.purpose,
             "createdAt": datetime.now(timezone.utc).isoformat(),
             "commit": git(args.repo, "rev-parse", "HEAD"),

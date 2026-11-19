@@ -6,7 +6,7 @@ using CloudLightBlizzard.Services.Drops;
 
 namespace CloudLightBlizzard.ViewModels;
 
-public sealed class DropsRow : ObservableObject
+public sealed partial class DropsRow : ObservableObject
 {
     public string Id { get; init; } = "";
     public string Primary { get; init; } = "";
@@ -224,7 +224,7 @@ public sealed class DropsPlatformViewModel : ObservableObject
     public DropsPlatformViewModel(DropsPlatform platform, string name) { Platform = platform; Name = name; }
 }
 
-public sealed class DropsViewModel : ObservableObject, IDisposable
+public sealed partial class DropsViewModel : ObservableObject, IDisposable
 {
     private enum SoopFailureKind
     {
@@ -254,7 +254,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         ? TwitchLoginButtonText : SelectedPlatform == DropsPlatform.Bilibili && !BilibiliDetails.LoggedIn
             ? "扫码登录" : SelectedPlatform == DropsPlatform.YouTube ? "开始观看" : "开始掉宝";
     public bool CanActiveStart => SelectedPlatform == DropsPlatform.Twitch
-        ? !IsTwitchLoginInProgress && !IsClearingTwitchLogin && !Twitch.Running
+        ? IsTwitchCoreAvailable && !IsTwitchLoginInProgress && !IsClearingTwitchLogin && !Twitch.Running
         : !ActivePlatform.Running;
     public bool CanActiveStop => ActivePlatform.Running || SelectedPlatform == DropsPlatform.Twitch &&
         (IsTwitchLoginInProgress || TwitchAuthState == "authorization_required");
@@ -272,16 +272,28 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         DropsPlatform.Bilibili => BilibiliDetails.Rooms.FirstOrDefault(room => room.Enabled)?.Url ?? "",
         _ => "",
     };
-    public string SoopWatchStatusText => string.Join(Environment.NewLine, _rows[DropsPlatform.Soop].Accounts.Select(row =>
-        $"{row.Primary} · {Text(row.Payload, "channelName", "尚未进入直播间")} · " +
-        (Bool(row.Payload, "connectionHealthy") ? "观看连接正常（资格另行确认）" : "观看连接尚未确认") +
-        $" · 最近成功心跳：{FormatSoopTime(Text(row.Payload, "heartbeatLastSuccess"))}"));
+    public string SoopWatchStatusText => string.Join(Environment.NewLine,SoopVisual.Accounts.Select(account=>
+        $"{account.Name} · {account.LoginText} · {account.WorkerText} · {account.ChannelText} · {account.HeartbeatText} · {account.OfficialText}" +
+        (account.WaitReason.Length > 0 ? $" · 等待原因：{account.WaitReason}" : "")));
     private static string FormatSoopTime(string value) => DateTimeOffset.TryParse(value, out var time)
         ? time.ToLocalTime().ToString("HH:mm:ss") : "尚未确认";
     private string _twitchCurrentProgressText = "当前没有有效观看任务";
     public string TwitchCurrentProgressText { get => _twitchCurrentProgressText; private set => Set(ref _twitchCurrentProgressText, value); }
     private string _twitchWatchRequestText = "观看请求尚未确认；以官方奖励进度为准。";
     public string TwitchWatchRequestText { get => _twitchWatchRequestText; private set => Set(ref _twitchWatchRequestText, value); }
+    private string _twitchNetworkRouteText = "尚无 Twitch 业务请求证据；设置页连通性不等于 Session 已验证。";
+    public string TwitchNetworkRouteText { get => _twitchNetworkRouteText; private set => Set(ref _twitchNetworkRouteText, value); }
+
+    private void ApplyTwitchNetworkDiagnostic(JsonElement data)
+    {
+        TwitchNetworkRouteText = $"{Text(data, "method")} {Text(data, "host")}{Text(data, "path")} · {Text(data, "route")}" +
+            $" {Text(data, "proxy")} · {Text(data, "stage")} · HTTP {Number(data, "http"):0} · {Text(data, "exception")}" +
+            $" · {Number(data, "elapsedMs"):0} ms · 第 {Number(data, "attempt"):0} 次";
+        if (Text(data, "stage") == "HTTP" && _twitchLastFailureKind is TwitchConnectionFailureKind.Network or
+            TwitchConnectionFailureKind.Proxy or TwitchConnectionFailureKind.ProxyAndDirect or
+            TwitchConnectionFailureKind.Timeout or TwitchConnectionFailureKind.Dns)
+            ClearTwitchFailure();
+    }
     private double _twitchCurrentProgress;
     public double TwitchCurrentProgress { get => _twitchCurrentProgress; private set => Set(ref _twitchCurrentProgress, value); }
     private string _twitchDataSourceText = "尚未成功读取活动与背包";
@@ -313,6 +325,8 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             (gen < previous.Generation || gen == previous.Generation &&
              (stateTime > 0 && previous.StateTime > 0 ? stateTime < previous.StateTime ||
                  stateTime == previous.StateTime && seq < previous.Sequence : seq < previous.Sequence))) return false;
+        if(platform==DropsPlatform.Soop && (!_stateVersions.TryGetValue(platform,out var generationBefore)||generationBefore.Generation!=gen))
+            SoopVisual.ResetSoopGeneration();
         _stateVersions[platform] = (gen, seq, stateTime);
         return true;
     }
@@ -415,7 +429,11 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             Raise(nameof(ActiveStartText)); Raise(nameof(CanActiveStart)); Raise(nameof(CanActiveStop));
         }
     }
-    public bool CanClearTwitchLogin => !IsClearingTwitchLogin;
+    private bool _twitchCoreBlocked;
+    private bool _canRepairTwitchSettings;
+    public bool IsTwitchCoreAvailable => !_twitchCoreBlocked;
+    public Visibility TwitchConfigRepairVisibility => _canRepairTwitchSettings ? Visibility.Visible : Visibility.Collapsed;
+    public bool CanClearTwitchLogin => IsTwitchCoreAvailable && !IsClearingTwitchLogin;
     private bool _isTwitchLoginInProgress;
     public bool IsTwitchLoginInProgress
     {
@@ -429,8 +447,8 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             Raise(nameof(ActiveStartText)); Raise(nameof(CanActiveStart)); Raise(nameof(CanActiveStop));
         }
     }
-    public bool CanTwitchLogin => !IsTwitchLoginInProgress && !IsClearingTwitchLogin && !_twitchLoggedIn;
-    public string TwitchLoginButtonText => IsClearingTwitchLogin ? "正在清除…"
+    public bool CanTwitchLogin => IsTwitchCoreAvailable && !IsTwitchLoginInProgress && !IsClearingTwitchLogin && !_twitchLoggedIn;
+    public string TwitchLoginButtonText => !IsTwitchCoreAvailable ? "初始化未完成" : IsClearingTwitchLogin ? "正在清除…"
         : !string.IsNullOrWhiteSpace(TwitchAuthorizationUrl) ? "打开授权页面"
         : IsTwitchLoginInProgress ? _twitchConnectionStage == TwitchConnectionStage.RequestingAuthorization
             ? "正在获取授权码…" : _twitchAuthState == "checking" && Twitch.Status.Contains("确认")
@@ -630,7 +648,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             Raise(nameof(TwitchRefreshProgressVisibility));
         }
     }
-    public bool CanRefreshTwitch => !IsTwitchRefreshing;
+    public bool CanRefreshTwitch => IsTwitchCoreAvailable && !IsTwitchRefreshing;
     public string TwitchRefreshButtonText => IsTwitchRefreshing ? "刷新中…" : "刷新进度";
     public Visibility TwitchRefreshProgressVisibility => IsTwitchRefreshing ? Visibility.Visible : Visibility.Collapsed;
     private string _twitchRefreshStatus = "";
@@ -688,9 +706,11 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         _soopRetryDelay = soopRetryDelay;
         _soopRetryOverride = soopRetryOverride;
         BilibiliDetails = new BilibiliDropsViewModel(Bilibili);
+        SoopVisual.PropertyChanged+=(_,_)=>Raise(nameof(SoopWatchStatusText));
         BilibiliDetails.PropertyChanged += (_, _) =>
         {
             Raise(nameof(ActiveAccountText)); Raise(nameof(ActiveStartText));
+            BilibiliVisual.UpdateRuntimeSummary(BilibiliDetails.WatchStateText);
         };
         Platforms = [Soop, YouTube, Twitch, Bilibili];
         foreach (var platform in Platforms)
@@ -754,6 +774,10 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
 
     public void RefreshTemporalStatus(DateTimeOffset now)
     {
+        foreach(var visual in _visuals.Values)visual.RefreshClock();
+        _twitchInventory?.RefreshClock();
+        BilibiliDetails.RefreshWatchClock();
+        Raise(nameof(TwitchAuthorizationRemainingText));
         if (_soopNextRetryAt is { } soopDeadline)
         {
             var seconds = Math.Max(0, (int)Math.Ceiling((soopDeadline - now).TotalSeconds));
@@ -1529,7 +1553,10 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         _host.RequestAsync(platform, "load_state", cancellationToken: token);
 
     public Task<JsonElement> RequestAsync(DropsPlatform platform, string command, object? payload = null,
-        CancellationToken token = default) => _host.RequestAsync(platform, command, payload, token);
+        CancellationToken token = default) => platform == DropsPlatform.Twitch && _twitchCoreBlocked &&
+            command is "login" or "start" or "auto_start" or "clear_auth" or "logout" or "refresh" or "save_settings" or "claim_drop" or "claim_all_drops"
+            ? Task.FromException<JsonElement>(new InvalidOperationException(Twitch.Summary))
+            : _host.RequestAsync(platform, command, payload, token);
 
     public Task<JsonElement> StartAsync(DropsPlatform platform) => _host.StartAsync(platform);
     public Task<JsonElement> StopAsync(DropsPlatform platform) => _host.StopAsync(platform);
@@ -1666,6 +1693,8 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         }
         TwitchAuthorizationExpiryText = DateTimeOffset.TryParse(expiresAt, out var expiry)
             ? $"验证码有效至 {expiry.ToLocalTime():HH:mm:ss}" : "请在官方页面提示的有效期内完成授权";
+        _twitchDeviceExpiry = expiry == default ? null : expiry;
+        Raise(nameof(TwitchAuthorizationRemainingText));
         SetTwitchLoggedIn(false);
         TwitchAuthorizationUrl = url;
         TwitchAuthorizationCode = code;
@@ -1778,6 +1807,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         if (_twitchLoggedIn == value) return;
         _twitchLoggedIn = value;
         Raise(nameof(IsTwitchLoggedIn));
+        Raise(nameof(TwitchAuthenticatedVisibility));
         Raise(nameof(TwitchLoginVisibility));
         Raise(nameof(TwitchLogoutVisibility));
         Raise(nameof(CanTwitchLogin));
@@ -1800,6 +1830,8 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
     private static TwitchConnectionFailureKind ClassifyTwitchFailure(string code, string message)
     {
         var value = $"{code} {message}".ToLowerInvariant();
+        if (value.Contains("配置异常") || value.Contains("数据目录正在被另一后台"))
+            return TwitchConnectionFailureKind.Worker;
         if (value.Contains("ssl_runtime_unavailable") || value.Contains("_ssl") ||
             value.Contains("ssl is not supported") || value.Contains("python ssl"))
             return TwitchConnectionFailureKind.SslRuntime;
@@ -1831,7 +1863,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             TwitchConnectionFailureKind.Authentication) return false;
         if (kind != TwitchConnectionFailureKind.Worker) return true;
         var value = message.ToLowerInvariant();
-        return !(value.Contains("modulenotfounderror") || value.Contains("no module named") ||
+        return !(value.Contains("配置异常") || value.Contains("数据目录正在被另一后台") || value.Contains("modulenotfounderror") || value.Contains("no module named") ||
                  value.Contains("业务核心加载失败") || value.Contains("业务核心不可用") ||
                  value.Contains("未找到 twitchdropsminer") || value.Contains("配置格式") ||
                  value.Contains("顶层必须是对象") || value.Contains("settings 必须是对象") ||
@@ -1910,6 +1942,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         }
         Raise(nameof(TwitchAuthState));
         Raise(nameof(TwitchAuthorizationVisibility));
+        Raise(nameof(TwitchLoginCardVisibility));
         Raise(nameof(CanTwitchLogin));
         Raise(nameof(TwitchLoginButtonText));
     }
@@ -1960,6 +1993,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         }
         else if (stage == TwitchConnectionStage.LoginSucceeded && !_twitchStartIntent)
         {
+            ClearTwitchFailure();
             CancelTwitchRetry();
         }
         else if (stage is TwitchConnectionStage.WaitingAuthorization or TwitchConnectionStage.AuthenticationExpired)
@@ -2225,23 +2259,26 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         if (state.TryGetProperty("runtime", out var runtime) && runtime.ValueKind == JsonValueKind.Object &&
             !Bool(runtime, "available", true))
             ApplyRuntimeError(platform, Text(runtime, "code"), Text(runtime, "message"));
+        ApplyVisualState(platform, state);
         }
         finally { _projectionPlatform = previousProjection; }
     }
 
     internal void ApplySoopAccountStatus(JsonElement state)
     {
+        SoopCampaigns.Apply(state);
         if (!state.TryGetProperty("uid", out var uidValue) || uidValue.ValueKind != JsonValueKind.String)
             return;
         var uid = uidValue.GetString() ?? "";
         if (string.IsNullOrWhiteSpace(uid)) return;
+        SoopVisual.UpdateAccount(state);
         var accountRows = _rows[DropsPlatform.Soop].Accounts;
         var accountIndex = accountRows.ToList().FindIndex(row => row.Id == uid);
         var accountRow = new DropsRow
         {
             Id = uid, Primary = uid,
-            Secondary = $"直播间：{Text(state, "channelName", "尚未进入")} · {Text(state, "status")}",
-            Status = Bool(state, "running") ? "运行中" : "已停止", Payload = state.Clone(),
+            Secondary = $"直播间：{Text(state, "channelName", "尚未进入")} · {SoopVisual.Accounts.FirstOrDefault(a=>a.Id==uid)?.LoginText}",
+            Status = SoopVisual.Accounts.FirstOrDefault(a=>a.Id==uid)?.WorkerText ?? "Worker：未启动", Payload = state.Clone(),
         };
         if (accountIndex >= 0) accountRows[accountIndex] = accountRow;
         else accountRows.Add(accountRow);
@@ -2308,8 +2345,8 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         AddRows(state, "accounts", Accounts, item => new DropsRow
         {
             Id = Text(item, "uid"), Primary = Text(item, "uid"),
-            Secondary = $"直播间：{Text(item, "channelName", "尚未进入")} · 任务：{Text(item, "missionTitle", "等待刷新")}",
-            Status = (Bool(item, "primary") ? "主账号 · " : "") + (Bool(item, "running") ? "运行中" : "已停止"),
+            Secondary = $"{Visuals.SoopAccountEvidence.From(item,Text(item,"uid"),vm.WorkerLifecycle,null).LoginText} · 直播间：{Text(item, "channelId", "尚未进入")} · 任务：{Text(item, "missionTitle", "等待刷新")}",
+            Status = (Bool(item, "primary") ? "主账号 · " : "") + Visuals.SoopAccountEvidence.From(item,Text(item,"uid"),vm.WorkerLifecycle,null).WorkerText,
             Payload = item.Clone(),
         });
         AddSoopTaskRows(state);
@@ -2383,7 +2420,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
                 Percent = Number(item, "percent"),
                 SyncState = Text(item, "progressState") switch
                 {
-                    "rollback" => "进度回退待确认", "watching" => "正在观看 · 等待服务端更新",
+                    "rollback" => "进度回退待确认", "watching" => "官方进度待确认",
                     "waiting_server" => "正在同步 / 观看状态待确认", "confirmed" => "已确认进度",
                     _ => "暂时无法确认",
                 },
@@ -2436,7 +2473,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         AddRows(state, "sessions", Accounts, item => new DropsRow
         {
             Id = Text(item, "profile"), Primary = Text(item, "profile"), Secondary = Text(item, "url"),
-            Status = Bool(item, "playing") && streamAvailable ? "已确认播放" : Bool(item, "running") ? "浏览器已启动，播放待确认" : "未运行", Payload = item.Clone(),
+            Status = YouTubeSessionStatus(item, streamAvailable), Payload = item.Clone(),
         });
         if (state.TryGetProperty("config", out var config))
         {
@@ -2467,7 +2504,11 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
                 Status = FormatSeconds(Number(item, "watch_seconds")), Payload = item.Clone(),
             });
         var enabledChannels = Channels.Count(row => row.Enabled);
-        vm.Status = vm.Running ? (sessions.Any(session => Bool(session, "playing")) ? "正在观看" : Tasks.Count > 0 ? "等待播放确认" : "正在检查频道") : "未运行";
+        var playing = sessions.Any(session => Bool(session, "playing") && Text(session, "playbackState") is not ("login_required" or "blocked"));
+        var restricted = sessions.FirstOrDefault(session => Text(session, "playbackState") is "login_required" or "blocked");
+        var restriction = restricted.ValueKind == JsonValueKind.Object ? Text(restricted, "playbackState") : "";
+        vm.Status = vm.Running ? (playing ? "正在观看" : restriction == "login_required" ? "YouTube 要求登录" :
+            restriction == "blocked" ? "YouTube 拒绝播放" : Tasks.Count > 0 ? "等待播放确认" : "正在检查频道") : "未运行";
         if (Tasks.Count > 0)
         {
             var seconds = History.Where(row => row.Id == Tasks[0].Id).Sum(row => Number(row.Payload, "watch_seconds"));
@@ -2477,8 +2518,17 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             vm.Summary = vm.Running
                 ? $"正在检查 {enabledChannels} 个已启用频道"
                 : $"{Accounts.Count} 个观看账号 · {enabledChannels} 个启用频道";
+        if (vm.Running && !playing && restriction.Length > 0)
+            vm.Summary = Text(restricted, "playbackMessage", "请手动打开该观看账号查看官方提示；未播放时不会累计本地时长。");
         UpdateYouTubeQuickStart(state, enabledChannels);
     }
+
+    private static string YouTubeSessionStatus(JsonElement session, bool streamAvailable) => Text(session, "playbackState") switch
+    {
+        "login_required" => "YouTube 要求登录",
+        "blocked" => "YouTube 拒绝播放",
+        _ => Bool(session, "playing") && streamAvailable ? "已确认播放" : Bool(session, "running") ? "浏览器已启动，播放待确认" : "未运行",
+    };
 
     private void ApplyTwitchWatchRequest(JsonElement watch)
     {
@@ -2494,6 +2544,42 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
 
     private void ApplyTwitch(JsonElement state, DropsPlatformViewModel vm)
     {
+        if (state.TryGetProperty("networkDiagnostics", out var requests) && requests.ValueKind == JsonValueKind.Array && requests.GetArrayLength() > 0)
+            ApplyTwitchNetworkDiagnostic(requests[requests.GetArrayLength() - 1]);
+        if (state.TryGetProperty("coreAvailable", out var coreAvailable))
+        {
+            var wasBlocked = _twitchCoreBlocked;
+            _twitchCoreBlocked = coreAvailable.ValueKind == JsonValueKind.False;
+            _canRepairTwitchSettings = _twitchCoreBlocked && state.TryGetProperty("configuration", out var config) && Bool(config, "canReset");
+            Raise(nameof(IsTwitchCoreAvailable));
+            Raise(nameof(TwitchConfigRepairVisibility));
+            Raise(nameof(CanTwitchLogin));
+            Raise(nameof(CanClearTwitchLogin));
+            Raise(nameof(CanActiveStart));
+            Raise(nameof(CanRefreshTwitch));
+            Raise(nameof(TwitchLoginButtonText));
+            if (_twitchCoreBlocked)
+            {
+                CancelTwitchRetry();
+                _twitchConnectionIntent = _twitchStartIntent = _twitchManualIntent = false;
+                vm.Running = false;
+                IsTwitchLoginInProgress = false;
+                SetTwitchAuthState("core_unavailable");
+                SetTwitchStage(TwitchConnectionStage.WorkerError,
+                    Text(state, "coreErrorKind") == "configuration" ? "Twitch 配置异常" : "Twitch 后台组件异常",
+                    Text(state, "coreError", "请检查组件或配置后重新检测；Session 未清除。"));
+                if (state.TryGetProperty("accounts", out var saved) && saved.ValueKind == JsonValueKind.Array && saved.GetArrayLength() > 0)
+                    Accounts.Add(new DropsRow { Primary = "已保存 Session（尚未验证）", Status = "初始化受阻" });
+                TwitchCurrentProgressText = "初始化尚未完成，暂不能读取官方观看任务。";
+                TwitchQuickStart.Steps[0].Update("incomplete", "配置或组件尚未就绪；Session 未清除", false, "");
+                return;
+            }
+            if (wasBlocked)
+            {
+                ClearTwitchFailure();
+                SetTwitchAuthState("logged_out");
+            }
+        }
         if (!vm.Running) TwitchWatchRequestText = "观看已停止。";
         else if (state.TryGetProperty("watchRequests", out var watch)) ApplyTwitchWatchRequest(watch);
         if (state.TryGetProperty("currentChannel", out var watchChannel))
@@ -2601,7 +2687,14 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         }
         else if (!loggedIn)
         {
-            if (authState == "checking")
+            if (authState == "checking" && _twitchLastFailureKind != TwitchConnectionFailureKind.None &&
+                _twitchConnectionStage is TwitchConnectionStage.RetryWaiting or TwitchConnectionStage.NetworkFailed or TwitchConnectionStage.ProxyUnavailable)
+            {
+                // A read snapshot can be captured between request failure and
+                // the coroutine's auth_state=failed. Keep the terminal state.
+                IsTwitchLoginInProgress = false;
+            }
+            else if (authState == "checking")
                 SetTwitchStage(TwitchConnectionStage.CheckingSession,
                     "正在检查 Twitch 登录状态…", "正在检查本机保存的登录信息", monitor: true);
             else if (!_twitchConnectionIntent)
@@ -2729,10 +2822,21 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
                     "Twitch 代理连接失败，仍在尝试…", _twitchLastError, monitor: true);
                 break;
             case "proxy_and_direct_failed":
-                RecordTwitchFailure(TwitchConnectionFailureKind.ProxyAndDirect,
-                    FriendlyTwitchFailure(TwitchConnectionFailureKind.ProxyAndDirect, ""), retryable: true);
-                SetTwitchStage(TwitchConnectionStage.Connecting,
-                    "Twitch 无法连接，仍在尝试…", _twitchLastError, monitor: true);
+                SetTwitchTemporaryFailure(TwitchConnectionFailureKind.ProxyAndDirect,
+                    "Twitch 代理和直连回退均失败；Session 尚未验证。");
+                break;
+            case "request_failed":
+                SetTwitchTemporaryFailure(detail == "proxy_and_direct_failure"
+                    ? TwitchConnectionFailureKind.ProxyAndDirect : TwitchConnectionFailureKind.Network,
+                    "网络连接失败，Session 尚未验证；已保存的登录信息保留。");
+                break;
+            case "proxy_auth_failed":
+                SetTwitchFailure(TwitchConnectionFailureKind.Proxy, "Twitch 代理认证失败（407），请检查代理凭据。Session 已保留。",
+                    retryable: false, scheduleRetry: false);
+                break;
+            case "unsafe_request_failed":
+                SetTwitchFailure(TwitchConnectionFailureKind.Network, "请求结果无法确认；未自动重复提交，Session已保留，请手动重试。",
+                    retryable: false, scheduleRetry: false);
                 break;
             case "network_failed":
             {
@@ -2798,6 +2902,12 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
 
     private void UpdateTwitchQuickStart(JsonElement state, bool loggedIn)
     {
+        if (_twitchCoreBlocked)
+        {
+            TwitchQuickStart.Steps[0].Update("incomplete", "配置或组件尚未就绪；Session 未清除", false, "");
+            TwitchQuickStart.RefreshSummary();
+            return;
+        }
         if (state.ValueKind == JsonValueKind.Object)
             _twitchSettingsReady = state.TryGetProperty("settings", out var settings) &&
                                    settings.ValueKind == JsonValueKind.Object;
@@ -2874,6 +2984,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
 
     private void RebuildTwitchCampaigns()
     {
+        TwitchInventory.SetScope(TwitchCampaignScopeKey);
         var tasks = _rows[DropsPlatform.Twitch].Tasks;
         tasks.Clear();
         foreach (var item in _twitchCampaigns.Where(IsTwitchCampaignVisible))
@@ -2898,7 +3009,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             ? "请先登录 Twitch 账号。"
             : _twitchCampaignScope switch
             {
-                TwitchCampaignScope.Priority => "当前没有可掉宝的优先游戏活动。",
+                TwitchCampaignScope.Priority => "当前筛选无结果：没有可掉宝的优先游戏活动。",
                 TwitchCampaignScope.All => "当前没有已获取到的掉宝活动。",
                 _ => "当前没有可参与的掉宝活动。",
             };
@@ -3031,17 +3142,20 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
     private void OnEventReceived(object? sender, WorkerEvent message) => Dispatch(() =>
     {
         if (message.Platform == DropsPlatform.Twitch && (_twitchUserStopped || _twitchUserLoggedOut || _twitchApplicationStopping) &&
-            (message.Name is "auth_required" or "login_status" or "connection_status" or "auth_state" or "current_channel" or "error" or "mining_status" or "watch_request" ||
+            (message.Name is "auth_required" or "login_status" or "connection_status" or "auth_state" or "current_channel" or "error" or "mining_status" or "watch_request" or "watch_schedule" ||
              message.Name == "status" && Bool(message.Payload, "running"))) return;
         if (message.Name is "state" or "account_status" or "auth_state" or "auth_required" or "login_status" or "error" or "status" or
-            "connection_status" or "drop" or "current_channel" or "games" or "campaigns_cleared" or "refresh_completed" or "reward" or "stream" or "watch_time" or "playback" or "watch_request")
+            "connection_status" or "network_request" or "proxy_policy" or "drop" or "current_channel" or "games" or "campaigns_cleared" or "refresh_completed" or "reward" or "stream" or "watch_time" or "playback" or "watch_request" or "watch_schedule" or "claim_progress" or "claim_result")
             if (!AcceptState(message.Platform, message.Payload)) return;
         var previousProjection = _projectionPlatform;
         _projectionPlatform = message.Platform;
         try
         {
+        if(message.Platform==DropsPlatform.Twitch)TwitchInventory.ApplyEvent(message.Name,message.Payload);
         if (message.Platform == DropsPlatform.Twitch && message.Name == "watch_request")
             ApplyTwitchWatchRequest(message.Payload);
+        if (message.Platform == DropsPlatform.Twitch && message.Name == "network_request")
+            ApplyTwitchNetworkDiagnostic(message.Payload);
         if (message.Platform == DropsPlatform.Soop && message.Name == "account_operation_timeout")
         {
             if (message.Payload.TryGetProperty("_workerGeneration", out var failedGeneration) &&
@@ -3091,6 +3205,7 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
         if (message.Platform == DropsPlatform.Bilibili)
         {
             BilibiliDetails.HandleEvent(message.Name, message.Payload);
+            BilibiliVisual.RefreshBilibili(BilibiliDetails);
             if (message.Name is "status" or "session")
             {
                 var bilibili = Bilibili;
@@ -3204,20 +3319,37 @@ public sealed class DropsViewModel : ObservableObject, IDisposable
             {
                 var fields = row.Payload.ValueKind == JsonValueKind.Object
                     ? row.Payload.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone()) : new Dictionary<string, JsonElement>();
-                fields["playing"] = JsonSerializer.SerializeToElement(Bool(message.Payload, "playing"));
+                var playbackState = Text(message.Payload, "playbackState");
+                fields["playing"] = JsonSerializer.SerializeToElement(Bool(message.Payload, "playing") && playbackState is not ("login_required" or "blocked"));
                 fields["running"] = JsonSerializer.SerializeToElement(true);
+                fields["playbackState"] = JsonSerializer.SerializeToElement(playbackState);
+                fields["playbackMessage"] = JsonSerializer.SerializeToElement(Text(message.Payload, "message"));
+                var updatedPayload = JsonSerializer.SerializeToElement(fields);
                 rows[rows.IndexOf(row)] = new DropsRow { Id = row.Id, Primary = row.Primary, Secondary = row.Secondary,
-                    Status = Bool(message.Payload, "playing") ? "已确认播放" : "浏览器已启动，播放待确认", Payload = JsonSerializer.SerializeToElement(fields) };
+                    Status = YouTubeSessionStatus(updatedPayload, streamAvailable: true), Payload = updatedPayload };
             }
-            YouTube.Status = rows.Any(item => item.Payload.ValueKind == JsonValueKind.Object && Bool(item.Payload, "playing")) ? "正在观看" : "等待播放确认";
+            var playing = rows.Any(item => item.Payload.ValueKind == JsonValueKind.Object && Bool(item.Payload, "playing"));
+            var blocked = rows.FirstOrDefault(item => item.Payload.ValueKind == JsonValueKind.Object && Text(item.Payload, "playbackState") is "login_required" or "blocked");
+            YouTube.Status = playing ? "正在观看" : blocked is not null ? blocked.Status : "等待播放确认";
+            if (playing) YouTube.Summary = $"{_youtubeCurrentLabel} · 已确认媒体播放，时长仅记为本地历史";
+            else if (blocked is not null) YouTube.Summary = Text(blocked.Payload, "playbackMessage",
+                "请手动打开该观看账号查看官方提示；未播放时不会累计本地时长。");
         }
         if (message.Platform == DropsPlatform.YouTube && message.Name == "stream" && YouTube.Running)
         {
             _lastYouTubeSuccessfulAt = DateTimeOffset.Now;
             RefreshTemporalStatus(DateTimeOffset.Now);
             _youtubeCurrentLabel = Text(message.Payload, "channel", Text(message.Payload, "title", "YouTube"));
-            if (YouTube.Running) YouTube.Status = "等待播放确认";
-            YouTube.Summary = $"{_youtubeCurrentLabel} · 已发现直播，等待确认播放";
+            var incomingUrl = Text(message.Payload, "url");
+            var changedStream = incomingUrl.Length > 0 && incomingUrl != _youtubeWatchUrl;
+            if (incomingUrl.Length > 0) _youtubeWatchUrl = incomingUrl;
+            var playing = !changedStream && _rows[DropsPlatform.YouTube].Accounts.Any(item =>
+                item.Payload.ValueKind == JsonValueKind.Object && Bool(item.Payload, "playing"));
+            var blocked = !changedStream && !playing ? _rows[DropsPlatform.YouTube].Accounts.FirstOrDefault(item =>
+                item.Payload.ValueKind == JsonValueKind.Object && Text(item.Payload, "playbackState") is "login_required" or "blocked") : null;
+            YouTube.Status = playing ? "正在观看" : blocked?.Status ?? "等待播放确认";
+            YouTube.Summary = playing ? $"{_youtubeCurrentLabel} · 已确认媒体播放，时长仅记为本地历史" : blocked is not null ? Text(blocked.Payload, "playbackMessage",
+                "请手动打开该观看账号查看官方提示；未播放时不会累计本地时长。") : $"{_youtubeCurrentLabel} · 已发现直播，等待确认播放";
         }
         if (message.Platform == DropsPlatform.YouTube && message.Name == "watch_time" && YouTube.Running)
         {

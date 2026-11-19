@@ -27,9 +27,15 @@ public sealed class AppSettings
     public bool YouTubeUseProxy { get; set; } = true;
     public bool TwitchUseProxy { get; set; } = true;
     public bool ShowAnnouncementBadge { get; set; } = true;
+    public string? PendingUpdateFrom { get; set; }
+    public string? PendingUpdateTo { get; set; }
+    public string? LastUpdateInstallStatus { get; set; }
     public string CloudServiceBaseUrl { get; set; } = CloudServiceConfiguration.DefaultBaseUrl;
     public bool AutoStartSoop { get; set; }
     public bool AutoStartTwitch { get; set; }
+    // Presentation only; never serialized to Twitch Core settings/priority_mode.
+    public bool TwitchOverviewPriorityOnly { get; set; }
+    public int SoopInventoryDisplayScope { get; set; }
     public bool BilibiliEnabled { get; set; }
     public bool BilibiliUseProxy { get; set; }
     public bool AutoStartBilibili { get; set; }
@@ -53,6 +59,8 @@ public sealed class AppSettings
     public List<long> ExpiredAccountIds { get; set; } = new();
     public string? OverwatchGamePath { get; set; }
     public string? RegionStoragePath { get; set; }
+    public bool RegionSnapshotAutoCleanup { get; set; } = true;
+    public int RegionSnapshotHistoryLimit { get; set; } = 2;
     public RegionBackupMode RegionBackupMode { get; set; } = RegionBackupMode.VerifiedDifference;
     public bool MigrationCompleted { get; set; }
     public string? SkippedUpdateVersion { get; set; }
@@ -86,6 +94,8 @@ public sealed class AppSettings
         var migration = existing?.MigrationCompleted == true
             ? new MigrationResult(false, false, false, Array.Empty<string>())
             : AppPaths.Current.MigrateLegacyData();
+        // A historical completed flag must not hide accounts left behind by a partial migration.
+        if (existing?.MigrationCompleted == true) AppPaths.Current.MigrateLegacyAccounts();
         var settings = LoadFrom(FilePath, rewrite: false);
         if (settings._persistenceBlocked) return settings;
         if (!settings.MigrationCompleted || migration.Migrated)
@@ -145,9 +155,7 @@ public sealed class AppSettings
 
     internal static string NormalizeMainSection(string? section) => section switch
     {
-        "accounts" or "region" or "stats" or "drops" or "snapshots" or "diagnostics" or "settings" or "about" => section,
-        // "overview" was removed in 2.1.0; old settings must open a real page.
-        "overview" => "accounts",
+        "overview" or "accounts" or "region" or "stats" or "drops" or "snapshots" or "diagnostics" or "settings" or "about" => section,
         _ => "accounts",
     };
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib
 import json
 import logging
@@ -11,6 +12,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from visual_metadata import campaign_visual, drop_visual
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Shared.protocol import (
@@ -18,6 +20,7 @@ from Shared.protocol import (
     WorkerBase,
     event,
     is_ssl_runtime_error,
+    validate_proxy_url,
     run_worker,
 )
 
@@ -33,6 +36,9 @@ class TwitchWorker(WorkerBase):
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._core: dict[str, Any] = {}
         self._core_error = ""
+        self._core_error_kind = ""
+        self._config_state: dict[str, Any] = {"state": "Missing", "canReset": False}
+        self._data_lease: Any = None
         self._settings: Any = None
         self._client: Any = None
         self._client_task: Any = None
@@ -48,6 +54,8 @@ class TwitchWorker(WorkerBase):
         self._last_snapshot: dict[str, Any] = {}
         self._snapshot_user_id: int | None = None
         self._inventory_sync_at = ""
+        self._last_network_trace: list[dict[str, Any]] = []
+        self._proxy_configured = False
         self._login_error_code = ""
         self._login_error_retryable = False
         self._continue_after_login = False
@@ -62,6 +70,7 @@ class TwitchWorker(WorkerBase):
             "get_campaigns": self.get_campaigns,
             "get_channels": self.get_channels,
             "claim_drop": self.claim_drop,
+            "claim_all_drops": self.claim_all_drops,
             "select_channel": self.select_channel,
             "reload": self.reload,
             "get_games": self.get_games,
@@ -70,12 +79,21 @@ class TwitchWorker(WorkerBase):
             "network_check": self.network_check,
             "clear_auth": self.clear_auth,
             "compatibility_check": self.compatibility_check,
+            "retry_core": self.retry_core,
+            "repair_settings": self.repair_settings,
+            "network_probe": self.network_probe,
         })
         self._migrate_legacy_proxy()
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
-        self._loop.run_forever()
+        try:
+            self._loop.run_forever()
+        finally:
+            if self._data_lease is not None:
+                self._data_lease.close()
+                self._data_lease = None
+            self._loop.close()
 
     def _core_path(self) -> Path | None:
         configured = os.environ.get("CLOUDLIGHT_TWITCH_CORE", "").strip()
@@ -87,9 +105,15 @@ class TwitchWorker(WorkerBase):
         return next((path.resolve() for path in candidates if (path / "twitch.py").is_file()), None)
 
     def _load_core(self) -> None:
+        self._core = {}
+        self._settings = None
+        self._core_error = ""
+        self._core_error_kind = ""
+        self._config_state = {"state": "Missing", "canReset": False}
         root = self._core_path()
         if root is None:
             self._core_error = "未找到 TwitchDropsMiner MIT 业务核心。"
+            self._core_error_kind = "core_missing"
             return
         try:
             sys.path.insert(0, str(root))
@@ -107,6 +131,13 @@ class TwitchWorker(WorkerBase):
             constants.SETTINGS_PATH = self.settings_path
             settings_module = importlib.import_module("settings")
             settings_module.SETTINGS_PATH = self.settings_path
+            from settings_store import FileLease
+            if self._data_lease is None:
+                try:
+                    self._data_lease = FileLease(self.data_dir / 'worker.lock').acquire()
+                except OSError:
+                    self._core_error_kind = "data_in_use"
+                    raise RuntimeError("Twitch 数据目录正在被另一后台使用或无法访问；请正常退出旧实例后重新检测。") from None
             twitch_module = importlib.import_module("twitch")
             twitch_module.COOKIES_PATH = self.cookies_path
             args = SimpleNamespace(
@@ -115,6 +146,9 @@ class TwitchWorker(WorkerBase):
             )
             had_settings = self.settings_path.is_file()
             self._settings = settings_module.Settings(args)
+            self._config_state = {"state": self._settings._store.state,
+                                  "recoveredFrom": self._settings._store.recovered_from,
+                                  "canReset": False}
             if not had_settings and (root / "lang" / "简体中文.json").is_file():
                 self._settings.language = "简体中文"
                 self._settings.save(force=True)
@@ -130,8 +164,38 @@ class TwitchWorker(WorkerBase):
                 root_logger.addHandler(self.logger.handlers[0])
             self.logger.debug("Twitch core loaded from %s", root)
         except Exception as exc:
-            self._core_error = f"Twitch 业务核心加载失败: {exc}"
-            self.logger.exception(self._core_error)
+            settings_error = getattr(sys.modules.get('settings_store'), 'SettingsError', ())
+            if isinstance(exc, settings_error):
+                self._core_error_kind = "configuration"
+                self._config_state = {"state": exc.state, "file": exc.path.name,
+                                      "canReset": exc.state in {"InvalidJson", "InvalidSchema"}}
+                self._core_error = str(exc) + " 请重新检测；无可用副本时可备份后恢复默认配置，自动领取将关闭。"
+                # No exception document/value is exposed through JSONL or logs.
+                self.logger.error("Twitch settings initialization failed [%s] file=%s", exc.state, exc.path.name)
+            else:
+                self._core_error_kind = self._core_error_kind or "core_load"
+                self._core_error = (str(exc) if self._core_error_kind == 'data_in_use' else
+                                    "Twitch 业务核心加载失败：" + type(exc).__name__ + "；请检查组件和本地诊断日志。")
+                self.logger.exception("Twitch core initialization failed")
+
+    def retry_core(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self._client_stopped.is_set():
+            raise RuntimeError("Twitch 正在运行或清理，请先停止。")
+        if not self._core:
+            self._load_core()
+            if self._core:
+                self.on_proxy_changed()
+        return self.load_state({})
+
+    def repair_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get('confirmDefaults') is not True:
+            raise ValueError("恢复默认配置需要明确确认；不会清除 Session，自动领取保持关闭。")
+        if not self._client_stopped.is_set() or self._core_error_kind != 'configuration' or not self._config_state.get('canReset'):
+            raise RuntimeError("当前配置状态不允许恢复默认。")
+        from settings_store import SettingsStore
+        from settings import default_settings
+        SettingsStore(self.settings_path, default_settings).reset_defaults()
+        return self.retry_core({})
 
     def _require_core(self) -> None:
         self.require_runtime()
@@ -145,6 +209,8 @@ class TwitchWorker(WorkerBase):
         queries = constants.GQL_QUERIES
         return {
             "upstreamCommit": "22d0c6134f9291d1e904012c465504a22bd3f97c",
+            "clientUpstreamCommit": "69a4ff9e1d76e84d4243ded21f6e48df46e170ec",
+            "progressTimerUpstreamCommit": "378697a3f35380e87b62b1e6059e18f6669a98b1",
             "watchPathUpstreamCommit": "f693b0ca41301ac2282f3978713479efebe0490e",
             "watchTransport": "playlist",
             "watchIntervalSeconds": constants.WATCH_INTERVAL.total_seconds(),
@@ -184,6 +250,8 @@ class TwitchWorker(WorkerBase):
 
     @staticmethod
     def _connection_error(exc: BaseException) -> tuple[str, str, str, bool]:
+        if getattr(exc, 'category', '') == 'network_route':
+            return 'network', exc.code, str(exc), exc.retryable
         if getattr(exc, "category", "") == "oauth":
             return "oauth", exc.code, str(exc), exc.retryable
         name = exc.__class__.__name__.casefold()
@@ -196,9 +264,11 @@ class TwitchWorker(WorkerBase):
             )
         if "certificate_verify_failed" in message or "certificate" in name:
             return "ssl_certificate", "certificate_verify_failed", "Twitch HTTPS 证书验证失败。", False
+        if "sslerror" in name:
+            return "ssl_certificate", "tls_handshake_failed", "Twitch TLS 握手失败；证书验证保持开启，请检查代理和证书链。", False
         if "proxy" in name and getattr(exc, "status", None) == 407:
             return "proxy", "proxy_authentication_required", "Twitch 代理要求认证，请检查代理账号和密码。", False
-        if exc.__class__.__name__ in {"LoginException", "CaptchaRequired"} or getattr(exc, "status", None) == 401:
+        if exc.__class__.__name__ in {"LoginException", "CaptchaRequired"}:
             return "authentication", "authentication_expired", "Twitch 登录信息已失效，请重新登录。", False
         if "timeout" in name or isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
             return "network", "connection_timeout", "Twitch 连接失败：连接超时。", True
@@ -366,6 +436,10 @@ class TwitchWorker(WorkerBase):
 
     async def _shutdown_client_safely(self, client: Any) -> None:
         try:
+            client._claim_stopping = True
+            gate = getattr(client, "_claim_coordinator", None)
+            if gate is not None:
+                await gate.cancel_pending()
             await client.shutdown()
         except asyncio.CancelledError:
             self.logger.debug("Twitch core shutdown was cancelled; forcing session cleanup")
@@ -379,6 +453,7 @@ class TwitchWorker(WorkerBase):
             await asyncio.sleep(0.25)
 
     def _capture_snapshot(self, client: Any) -> None:
+        self._last_network_trace = list(getattr(client, '_cloudlight_network_diagnostics', self._last_network_trace))
         auth = getattr(client, "_auth_state", None)
         if hasattr(auth, "user_id"):
             self._authenticated_user_id = int(auth.user_id)
@@ -412,6 +487,8 @@ class TwitchWorker(WorkerBase):
             "available_drops_check": self._settings.available_drops_check,
             "auto_claim_drops": self._settings.auto_claim_drops,
             "priority_mode": mode.name,
+            "campaign_watch_priority": copy.deepcopy(getattr(self._settings, "campaign_watch_priority", {})),
+            "campaign_display_sort": getattr(self._settings, "campaign_display_sort", "recommended"),
         }
 
     def _account_summary(self) -> str:
@@ -433,12 +510,17 @@ class TwitchWorker(WorkerBase):
             "inventory": self.get_inventory({}), "channels": self.get_channels({}),
             "currentChannel": self._current_channel(), "proxy": self.proxy,
             "currentDrop": self._current_drop(),
+            "watchSchedule": dict(getattr(self._client, "_cloudlight_schedule", {})),
             "inventorySource": "remote" if getattr(self._client, "_cloudlight_inventory_loaded", False) else "cache" if self._last_snapshot else "unavailable",
             "lastInventorySyncAt": str(getattr(self._client, "_cloudlight_inventory_updated_at", self._inventory_sync_at)),
             "availableGames": available_games, "games": available_games,
             "websockets": self._websocket_state(), "languages": self.get_languages({}),
             "watchRequests": dict(getattr(self._client, "_cloudlight_watch_requests", {})),
+            "claimOperations": {"submitted": getattr(getattr(self._client, "_claim_coordinator", None), "attempts", 0)},
             "coreAvailable": bool(self._core), "coreError": self._core_error,
+            "networkDiagnostics": list(getattr(self._client, '_cloudlight_network_diagnostics', self._last_network_trace)),
+            "proxyPolicy": self._safe_proxy_policy(),
+            "coreErrorKind": self._core_error_kind, "configuration": dict(self._config_state),
             "authState": auth_state, "authRequired": auth_required,
             "loginError": self._login_error,
             "loginErrorCode": self._login_error_code,
@@ -592,7 +674,10 @@ class TwitchWorker(WorkerBase):
             "language", "dark_mode", "exclude", "priority", "autostart_tray",
             "connection_quality", "tray_notifications", "enable_badges_emotes",
             "available_drops_check", "auto_claim_drops", "priority_mode",
+            "campaign_watch_priority", "campaign_display_sort",
         }
+        previous = copy.deepcopy(self._settings._settings)
+        staged = copy.deepcopy(previous)
         for key in fields:
             if key not in changes:
                 continue
@@ -604,10 +689,37 @@ class TwitchWorker(WorkerBase):
                 value = self._core["PriorityMode"][mode_name]
             elif key == "connection_quality":
                 value = max(1, min(6, int(value)))
-            setattr(self._settings, key, value)
-        self._settings.save(force=True)
+            elif key == "campaign_watch_priority":
+                from campaign_priority import validate_priorities
+                validate_priorities(value)
+                # Merge by stable game ID, retaining other games and unknown fields.
+                merged = copy.deepcopy(staged.get(key, {}))
+                for game_id, entry in value.items():
+                    merged[game_id] = {**merged.get(game_id, {}), **entry}
+                value = merged
+            elif key == "campaign_display_sort" and value not in {"recommended", "ending", "name", "progress", "status"}:
+                raise ValueError("显示排序无效")
+            staged[key] = value
+        self._settings._store.encode(staged)
+        self._settings._settings = staged
+        try:
+            self._settings.save(force=True)
+        except Exception:
+            self._settings._settings = previous
+            raise
         if self._client is not None:
-            self.reload({})
+            client = self._client
+            if set(changes) <= {"campaign_watch_priority", "campaign_display_sort"}:
+                if "campaign_watch_priority" in changes:
+                    def changed():
+                        if self._client is not client:
+                            return
+                        client._campaign_priority_changed = True
+                        if client._state is self._core["State"].IDLE:
+                            client.change_state(self._core["State"].GAMES_UPDATE)
+                    self._loop.call_soon_threadsafe(changed)
+            else:
+                self.reload({})
         return self._settings_dict()
 
     def on_proxy_changed(self) -> None:
@@ -617,12 +729,61 @@ class TwitchWorker(WorkerBase):
         global_proxy = URL(self.proxy["proxyUrl"]) if self.proxy["enableProxy"] else URL()
         object.__setattr__(self._settings, "_cloudlight_global_proxy", global_proxy)
         object.__setattr__(self._settings, "_cloudlight_fallback_direct", bool(self.proxy["fallbackDirect"]))
-        self._settings._settings["proxy"] = URL()
-        self._settings.save(force=True)
-        if self.running:
+        # Global proxy is a runtime override; preserve the saved Core preference.
+        watching, connecting = self.running, not self._client_stopped.is_set()
+        continue_watching = self._continue_after_login
+        event('proxy_policy', self._safe_proxy_policy())
+        if watching or connecting:
             event("notice", {"message": "Twitch 代理设置将在后台服务重启后生效。"})
             self.stop({})
-            self.start({})
+            if watching: self.start({})
+            else: self.login({'continueWatching':continue_watching})
+
+    def set_proxy(self, payload: dict[str, Any]) -> dict[str, Any]:
+        enabled = bool(payload.get('enableProxy', payload.get('EnableProxy',False)))
+        url = str(payload.get('proxyUrl',payload.get('ProxyUrl',''))).strip()
+        fallback = bool(payload.get('fallbackDirect',payload.get('FallbackDirect',False)))
+        if enabled: url = validate_proxy_url(url)
+        policy = {'enableProxy':enabled,'proxyUrl':url,'fallbackDirect':fallback}
+        if self._proxy_configured and policy == self.proxy: return self.proxy
+        self.proxy = policy
+        self._proxy_configured = True
+        self.on_proxy_changed()
+        return self.proxy
+
+    def _safe_proxy_policy(self) -> dict[str, Any]:
+        if not self._core: return {'enabled':self.proxy['enableProxy'],'fallbackDirect':self.proxy['fallbackDirect']}
+        from network_policy import safe_proxy
+        return {'enabled':self.proxy['enableProxy'],'proxy':safe_proxy(self.proxy['proxyUrl']),
+                'fallbackDirect':self.proxy['fallbackDirect']}
+
+    def network_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_core()
+        return self._submit(self._network_probe(str(payload.get('endpoint','all'))), timeout=100)
+
+    async def _network_probe(self, endpoint: str = 'all') -> dict[str, Any]:
+        import aiohttp
+        from network_policy import request
+        from utils import ExponentialBackoff
+        async def unless(coro): return await coro
+        async def wait_closed(): await asyncio.sleep(3600)
+        gui = SimpleNamespace(close_requested=False,coro_unless_closed=unless,wait_until_closed=wait_closed,
+                              connection=SimpleNamespace(update=lambda *args: None))
+        rows = []
+        async with aiohttp.ClientSession(trust_env=False,cookie_jar=aiohttp.DummyCookieJar(),
+                                         timeout=aiohttp.ClientTimeout(total=15,sock_connect=10)) as session:
+            async def get_session(): return session
+            client = SimpleNamespace(settings=self._settings,gui=gui,get_session=get_session)
+            endpoints = {'validate':'https://id.twitch.tv/oauth2/validate','gql':'https://gql.twitch.tv/gql','web':'https://www.twitch.tv/'}
+            if endpoint != 'all' and endpoint not in endpoints: raise ValueError('未知Twitch诊断目标')
+            for url in endpoints.values() if endpoint == 'all' else (endpoints[endpoint],):
+                try:
+                    async with request(client,'GET',url,None,{},ExponentialBackoff) as response:
+                        rows.append({'host':url.split('/')[2],'http':response.status,'reached':True})
+                except Exception as exc:
+                    rows.append({'host':url.split('/')[2],'exception':type(exc).__name__,'reached':False})
+            return {'policy':self._safe_proxy_policy(),'endpoints':rows,
+                    'requests':getattr(client,'_cloudlight_network_diagnostics',[]),'authenticated':False}
 
     def refresh(self, payload: dict[str, Any]) -> dict[str, Any]:
         client = self._client
@@ -727,6 +888,7 @@ class TwitchWorker(WorkerBase):
                 availability = "unavailable"
             result.append({
                 "id": campaign.id, "name": campaign.name, "game": game_name,
+                **campaign_visual(campaign),
                 "linked": campaign.linked, "active": campaign.active,
                 "upcoming": campaign.upcoming, "expired": campaign.expired,
                 "eligible": campaign.eligible, "finished": campaign.finished,
@@ -738,6 +900,7 @@ class TwitchWorker(WorkerBase):
                 "claimedDrops": campaign.claimed_drops, "totalDrops": campaign.total_drops,
                 "requiredMinutes": required_minutes, "remainingMinutes": remaining_minutes,
                 "progress": progress,
+                "drops": [{"id": drop.id, "name": str(getattr(drop, "name", "")), **drop_visual(drop, campaign)} for drop in drops],
             })
         return result
 
@@ -748,18 +911,30 @@ class TwitchWorker(WorkerBase):
         result = []
         for campaign in self._client.inventory:
             for drop in campaign.drops:
-                result.append({
-                    "id": drop.id, "campaignId": campaign.id, "campaign": campaign.name,
-                    "game": campaign.game.name, "name": drop.name,
-                    "currentMinutes": drop.real_current_minutes, "requiredMinutes": drop.required_minutes,
-                    "estimatedExtraMinutes": drop.extra_current_minutes,
-                    "progressSource": "remote_with_estimate" if drop.extra_current_minutes else "remote",
-                    "progress": min(1, drop.real_current_minutes / drop.required_minutes) if drop.required_minutes > 0 else 0,
-                    "completed": drop.watch_requirement_completed,
-                    "claimed": drop.is_claimed, "canClaim": drop.can_claim,
-                    "startsAt": drop.starts_at.isoformat(), "endsAt": drop.ends_at.isoformat(),
-                })
+                result.append(self._drop_snapshot(drop, campaign))
         return result
+
+    def _drop_snapshot(self, drop: Any, campaign: Any = None) -> dict[str, Any]:
+        """Additive read-only DTO, shared by campaign, inventory and current drop."""
+        confirmed, estimated = drop.real_current_minutes, drop.extra_current_minutes
+        campaign = campaign if campaign is not None else getattr(drop, "campaign", None)
+        return {
+            "id": drop.id, "campaignId": str(getattr(campaign, "id", "")), "campaign": str(getattr(campaign, "name", "")),
+            **drop_visual(drop, campaign), "name": drop.name,
+            "currentMinutes": confirmed, "requiredMinutes": drop.required_minutes,
+            "estimatedExtraMinutes": estimated,
+            "progressSource": "remote_with_estimate" if estimated else "remote",
+            "progress": min(1, confirmed / drop.required_minutes) if drop.required_minutes > 0 else 0,
+            "completed": getattr(drop, "watch_requirement_completed", False),
+            "claimed": getattr(drop, "is_claimed", False), "canClaim": getattr(drop, "can_claim", False),
+            "preconditionDropIds": list(getattr(drop, "precondition_drops", ())),
+            "preconditionsMet": getattr(drop, "preconditions_met", None),
+            "preconditionsSatisfiedForMining": getattr(drop, "preconditions_satisfied_for_mining", None),
+            "eligible": getattr(campaign, "eligible", None),
+            "startsAt": getattr(drop, "starts_at", None).isoformat() if getattr(drop, "starts_at", None) else "",
+            "endsAt": getattr(drop, "ends_at", None).isoformat() if getattr(drop, "ends_at", None) else "",
+            "lastInventorySyncAt": str(getattr(self._client, "_cloudlight_inventory_updated_at", getattr(self, "_inventory_sync_at", ""))),
+        }
 
     @staticmethod
     def _remote_remaining_minutes(drop: Any, visited: frozenset[str] = frozenset()) -> int:
@@ -780,74 +955,174 @@ class TwitchWorker(WorkerBase):
             self._inventory_sync_at = ""
 
     @staticmethod
-    def _find_drop(client: Any, drop_id: str) -> Any | None:
-        for campaign in client.inventory:
-            for drop in campaign.drops:
-                if drop.id == drop_id:
-                    return drop
-        return None
+    def _find_drop(client: Any, drop_id: str, campaign_id: str = "") -> Any | None:
+        matches = [drop for campaign in client.inventory for drop in campaign.drops
+                   if drop.id == drop_id and (not campaign_id or campaign.id == campaign_id)]
+        return matches[0] if len(matches) == 1 else None
 
     def _current_drop(self) -> dict[str, Any] | None:
         client = self._client
         drop = getattr(getattr(getattr(client, "gui", None), "progress", None), "drop", None)
         if drop is None or not self.running:
             return None
-        confirmed = drop.real_current_minutes
-        estimated = drop.extra_current_minutes
-        return {"id": drop.id, "name": drop.name, "campaign": drop.campaign.name,
-                "currentMinutes": confirmed, "requiredMinutes": drop.required_minutes,
-                "estimatedExtraMinutes": estimated,
-                "progress": min(1, confirmed / drop.required_minutes) if drop.required_minutes > 0 else 0,
-                "progressSource": "remote_with_estimate" if estimated else "remote",
-                "lastInventorySyncAt": str(getattr(client, "_cloudlight_inventory_updated_at", ""))}
+        return self._drop_snapshot(drop)
 
     def claim_drop(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from claim_guard import MESSAGES
         drop_id = str(payload.get("id", "")).strip()
         if not drop_id:
-            return {"status": "not_found", "state": self.load_state({})}
+            return {"status": "not_found", "message": MESSAGES["not_found"], "state": self.load_state({})}
         client = self._client
         if client is None or not self.running:
             self.logger.warning("Twitch 奖励领取失败：掉宝服务尚未运行")
-            return {"status": "not_running", "state": self.load_state({})}
-        return self._submit(self._claim_drop(client, drop_id), timeout=60)
+            return {"status": "not_running", "message": MESSAGES["not_running"], "state": self.load_state({})}
+        return self._submit(self._claim_drop(client, drop_id, campaign_id=str(payload.get("campaignId", ""))), timeout=90)
 
-    async def _claim_drop(self, client: Any, drop_id: str) -> dict[str, Any]:
-        drop = self._find_drop(client, drop_id)
+    async def _claim_drop(self, client: Any, drop_id: str, *, refresh: bool = True, retry: bool = True, campaign_id: str = "") -> dict[str, Any]:
+        from claim_guard import MESSAGES
+        from claim_guard import coordinator
+        gate = coordinator(client)
+        async with gate.transaction():
+            attempts = gate.attempts
+            result = await self._claim_drop_locked(client, drop_id, refresh=refresh, retry=retry, campaign_id=campaign_id)
+            result["submitted"] = gate.attempts > attempts
+            result["message"] = MESSAGES.get(result["status"], MESSAGES["failed"])
+            return result
+
+    async def _claim_drop_locked(self, client: Any, drop_id: str, *, refresh: bool, retry: bool, campaign_id: str = "") -> dict[str, Any]:
+        from claim_guard import coordinator
+        gate = coordinator(client)
+        if refresh:
+            try:
+                async with asyncio.timeout(20):
+                    await client.fetch_inventory()
+            except Exception:
+                return {"status": "inventory_error", "state": self.load_state({})}
+        drop = self._find_drop(client, drop_id, campaign_id)
         if drop is None:
             self.logger.warning("Twitch 奖励暂时无法领取：未找到对应奖励")
             return {"status": "not_found", "state": self.load_state({})}
         name = drop.name
+        prior = gate.pending(drop)
         if drop.is_claimed:
+            gate.record(drop, "already_claimed")
             return {"status": "already_claimed", "state": self.load_state({})}
-        if not drop.watch_requirement_completed or not drop.can_claim:
+        if not drop.watch_requirement_completed or not drop.can_claim or not drop.campaign.eligible:
             self.logger.warning("Twitch 奖励暂时无法领取：%s", name)
             return {"status": "not_claimable", "state": self.load_state({})}
+        if prior and prior["status"] == "unconfirmed":
+            if not refresh or not retry or time.monotonic() - prior["at"] < 60:
+                return {"status": "unconfirmed", "state": self.load_state({})}
+            # A later, explicit operation may retry only after a fresh official
+            # read still identifies this same instance as claimable.
+            gate.record(drop, "retry_ready")
+            client._claim_results.pop(gate.drop_key(drop), None)
+        with self._control_lock:
+            stopping = self._controls_pending > 0
+        if stopping or client is not self._client or not self.running or getattr(client, "_claim_stopping", False):
+            return {"status": "not_submitted", "state": self.load_state({})}
 
         try:
             # TimedDrop.claim() invokes the TwitchDropsMiner ClaimDrop GQL mutation.
-            if not await drop.claim():
-                self.logger.warning("Twitch 奖励暂时无法领取：%s", name)
-                return {"status": "failed", "state": self.load_state({})}
+            await drop.claim()
+            status = (gate.pending(drop) or {}).get("status", "unconfirmed")
+            if status in {"claimed", "already_claimed"}:
+                status = "unconfirmed"
+                gate.record(drop, status)
 
             # Refresh only the Core inventory. Do not restart the worker/state machine
             # or disturb the currently watched campaign/channel.
-            await client.fetch_inventory()
-            refreshed_drop = self._find_drop(client, drop_id)
+            if not refresh:
+                return {"status": status, "state": self.load_state({})}
+            async with asyncio.timeout(20):
+                await client.fetch_inventory()
+            refreshed_drop = self._find_drop(client, drop_id, drop.campaign.id)
             if refreshed_drop is None or not refreshed_drop.is_claimed:
                 self.logger.warning("Twitch 奖励领取结果尚未同步：%s", name)
-                return {"status": "unconfirmed", "state": self.load_state({})}
+                return {"status": status, "state": self.load_state({})}
 
+            gate.record(drop, "claimed")
+            if hasattr(refreshed_drop, "notify_claim_confirmed"):
+                refreshed_drop.notify_claim_confirmed()
             self.logger.info("Twitch 奖励领取成功：%s", name)
+            client._campaign_priority_changed = True
             return {"status": "claimed", "state": self.load_state({})}
         except Exception as exc:
             if self._runtime_error_category(exc) == "authentication":
                 self.logger.warning("Twitch 登录状态已失效，请重新登录")
-                status = "authentication_error"
+                status = "unconfirmed"
             else:
                 self.logger.warning("Twitch 奖励领取失败：网络连接异常")
-                status = "network_error"
-            self.logger.debug("Twitch manual claim detail", exc_info=True)
+                status = "unconfirmed"
             return {"status": status, "state": self.load_state({})}
+
+    def claim_all_drops(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._client is None or not self.running:
+            from claim_guard import MESSAGES
+            return {"status": "not_running", "message": MESSAGES["not_running"], "results": [], "state": self.load_state({})}
+        return self._submit(self._claim_all_drops(self._client), timeout=280)
+
+    async def _claim_all_drops(self, client: Any) -> dict[str, Any]:
+        from claim_guard import coordinator
+        gate = coordinator(client)
+        if gate.batch:
+            return {"status": "busy", "message": "本账号已有批量领取正在执行。", "results": []}
+        gate.batch = True
+        try:
+            async with gate.transaction():
+                return await self._claim_all_locked(client)
+        finally:
+            gate.batch = False
+
+    async def _claim_all_locked(self, client: Any) -> dict[str, Any]:
+        from claim_guard import MESSAGES, coordinator
+        try:
+            async with asyncio.timeout(20):
+                await client.fetch_inventory()
+        except Exception:
+            return {"status": "inventory_error", "message": MESSAGES["inventory_error"], "results": [], "state": self.load_state({})}
+        # Snapshot IDs only; each operation re-resolves the latest inventory object.
+        ids = list(dict.fromkeys((c.id, d.id) for c in client.inventory for d in c.drops
+                                if c.eligible and d.can_claim and not d.is_claimed and d.watch_requirement_completed))
+        results = []
+        deadline = time.monotonic() + 230
+        for campaign_id, drop_id in ids:
+            with self._control_lock:
+                stop_pending = self._controls_pending > 0
+            if time.monotonic() >= deadline or stop_pending:
+                results.append({"id": drop_id, "campaignId": campaign_id, "status": "not_submitted", "message": MESSAGES["not_submitted"]})
+                continue
+            event("claim_progress", {"total": len(ids), "current": self._find_drop(client, drop_id, campaign_id).name, "results": results})
+            result = await self._claim_drop(client, drop_id, refresh=False, retry=False, campaign_id=campaign_id)
+            results.append({"id": drop_id, "campaignId": campaign_id, "status": result["status"], "submitted": result["submitted"], "message": result["message"]})
+            event("claim_result", results[-1])
+            await asyncio.sleep(0.5)
+        refresh_error = ""
+        try:
+            async with asyncio.timeout(20):
+                await client.fetch_inventory()
+        except Exception:
+            refresh_error = "库存回查暂未完成，请稍后刷新。结果不确定的请求不会自动重发。"
+        if not refresh_error:
+            for result in results:
+                drop = self._find_drop(client, result["id"], result["campaignId"])
+                if drop is not None and drop.is_claimed:
+                    result["status"] = "claimed" if result.get("submitted", False) else "already_claimed"
+                    coordinator(client).record(drop, result["status"])
+                    if result["status"] == "claimed":
+                        drop.notify_claim_confirmed()
+                    result["message"] = MESSAGES[result["status"]]
+        success = sum(r["status"] == "claimed" for r in results)
+        skipped = sum(r["status"] == "already_claimed" for r in results)
+        unknown = sum(r["status"] == "unconfirmed" for r in results)
+        pending = sum(r["status"] == "not_submitted" for r in results)
+        client._campaign_priority_changed = True
+        summary = {"status": "completed", "total": len(ids), "success": success, "skipped": skipped,
+                   "unknown": unknown, "pending": pending,
+                   "failed": len(results) - success - skipped - unknown - pending, "results": results,
+                   "message": refresh_error, "current": ""}
+        event("claim_progress", summary)
+        return {**summary, "state": self.load_state({})}
 
     def get_channels(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         if self._client is None:
@@ -921,6 +1196,12 @@ class TwitchWorker(WorkerBase):
         except Exception:
             self.logger.exception("Twitch event loop finalization failed")
         self._loop.call_soon_threadsafe(self._loop.stop)
+        self._loop_thread.join(timeout=5)
+        if not self._loop_thread.is_alive():
+            self._loop.close()
+        if self._data_lease is not None:
+            self._data_lease.close()
+            self._data_lease = None
         return result
 
     async def _finish_loop(self) -> None:

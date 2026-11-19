@@ -2,6 +2,22 @@
 
 CloudLight Blizzard is licensed separately under GNU GPLv3. The following notices describe components whose authorship and license status remain independent of that project license.
 
+## Windows data and drawing dependencies (2026-11-15 maintenance)
+
+- Microsoft.Data.Sqlite 8.0.33 and System.Drawing.Common 8.0.33: Microsoft/.NET
+  Foundation components, MIT. The .NET MIT notice is included as
+  `THIRD_PARTY_LICENSES/System.Drawing.Common-MIT.txt`.
+- SQLitePCLRaw.bundle_e_sqlite3/config/provider/core 3.0.5:
+  <https://github.com/ericsink/SQLitePCL.raw>, Apache-2.0; complete license in
+  `THIRD_PARTY_LICENSES/SQLitePCLRaw-Apache-2.0.txt`.
+- The bundle uses the `SQLite` NuGet package 3.53.4 for the native e_sqlite3
+  binary. SQLite is public domain: <https://sqlite.org/copyright.html>.
+  The package's original notice is preserved as
+  `THIRD_PARTY_LICENSES/SQLite-Public-Domain.txt`.
+- Versions were selected to remove the reported vulnerable native SQLite 2.1.6
+  package and System.Drawing.Common 4.7.0 dependency; this does not change the
+  licenses or redistribution scope of the Drops cores below.
+
 ## TwitchDropsMiner-NoAutoClaim / DevilXD TwitchDropsMiner
 
 - Integration source: <https://github.com/yundan125/TwitchDropsMiner-NoAutoClaim>
@@ -24,29 +40,12 @@ Copyright (c) 2024 DevilXD
 - CloudLight maintainer: cloudlight
 - License status checked 2026-08-20: no explicit license was found in the CloudLight repository or its direct upstream.
 
-Attribution records provenance only; it does not grant or imply redistribution rights. CloudLight Blizzard does not relicense this third-party source as GPLv3 or claim it as original CloudLight Blizzard code. The adapter is kept separate and release builds must not automatically bundle unlicensed upstream source without confirmed permission or a valid clean-room implementation.
-
-The Drops build now records the actual external Core path, Git commit, worktree
-state, runtime source SHA256, required capabilities and tool versions in
-`build-manifest.json`. The validated local-use baseline is commit
-`6050b8a35690b091996a1efedad4655b1b094cac`; this record does not constitute permission.
-`build.ps1` and ordinary `dotnet publish` default to Distribution and block a
-bundled SOOP Core. An explicitly selected Local build is for local use only.
-`-OmitUnlicensedSoopCore` builds the adapter without this Core in a separate
-artifacts directory; that adapter reports SOOP unavailable and cannot load
-an external Core into a frozen distribution. The feature remains in the UI.
-Full SOOP binary redistribution requires confirmation from the rights holders.
-
-On 2026-10-13 the publisher, Cloud-Light125 / cloudlight, identified the bundled
-SOOP Core source as their own and explicitly authorized packaging and public
-GitHub Release distribution. The declaration and exact permitted Core commit
-and source digest are recorded in
-`Integrations/Drops/soop/redistribution-authorization.json`. Distribution builds
-now require that declaration to match the actual Core, record its SHA256, and
-verify the resulting Workers. The earlier default restriction above describes
-builds without such authorization; Local and adapter-only builds remain
-available. This is the publisher's declaration, not a newly inferred MIT/GPL
-license for the direct upstream. Original source and upstream attribution remain.
+CloudLight Blizzard keeps the SOOP adapter separate from the bundled third-party
+Core. The build verifies the pinned Core commit and exact runtime source digest
+listed in `Integrations/Drops/soop/core-baseline.json`. The source and direct-upstream
+attribution apply to the frozen SOOP Worker bundled in the Windows installer.
+The CloudLight Blizzard GPLv3 license applies to the project code and does not
+relicense the external Core.
 
 ## CloudLight Overwatch YouTube Watcher
 
@@ -100,3 +99,7 @@ by the new Worker UI architecture.
 
 The NuGet package metadata remains the authoritative source for any
 transitive package notices.
+
+# SOOP official platform mark
+
+The unchanged favicon from `https://res.sooplive.com/favicon.ico` identifies the SOOP platform. Source and SHA256 are recorded in `THIRD_PARTY_LICENSES/SOOP-Brand-Source.txt`. CloudLight Blizzard is an independent application and does not claim official affiliation.

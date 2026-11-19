@@ -14,6 +14,98 @@ namespace CloudLightBlizzard.Views.Pages;
 
 public partial class DropsPage : UserControl
 {
+    private readonly Dictionary<DropsPlatform, string> _workspaceSections = new();
+    internal string WorkspaceSection => _workspaceSections.GetValueOrDefault(_platform, "overview");
+    internal void SelectPlatform(DropsPlatform platform)
+    {
+        var tab = platform switch { DropsPlatform.Soop => SoopTab, DropsPlatform.Twitch => TwitchTab,
+            DropsPlatform.Bilibili => BilibiliTab, _ => YouTubeTab };
+        tab.IsChecked = true;
+    }
+
+    internal void ShowWorkspace(string section)
+    {
+        _workspaceSections[_platform] = section;
+        var activities = _platform == DropsPlatform.Soop && section == "activities";
+        if (activities && SoopActivitiesHost.Children.Count == 0)
+        {
+            SoopWorkspace.SoopPanel.Children.Remove(SoopWorkspace.ActivitiesPanel);
+            SoopWorkspace.SoopPanel.Children.Remove(SoopWorkspace.ActivitiesFooter);
+            SoopWorkspace.ActivitiesFooter.Visibility = Visibility.Visible;
+            SoopWorkspace.ActivitiesPanel.PageFooter = SoopWorkspace.ActivitiesFooter;
+            SoopActivitiesHost.Children.Add(SoopWorkspace.ActivitiesPanel);
+        }
+        if (activities && DropsScrollContent.Children.Contains(DropsRuntimeSummary))
+        {
+            DropsScrollContent.Children.Remove(DropsRuntimeSummary);
+            DockPanel.SetDock(DropsRuntimeSummary, Dock.Top);
+            SoopActivitiesHost.Children.Insert(0, DropsRuntimeSummary);
+            SoopWorkspace.ActivitiesPanel.ScrollToTop();
+        }
+        else if (!activities && SoopActivitiesHost.Children.Contains(DropsRuntimeSummary))
+        {
+            SoopActivitiesHost.Children.Remove(DropsRuntimeSummary);
+            DropsScrollContent.Children.Insert(0, DropsRuntimeSummary);
+        }
+        SoopActivitiesHost.Visibility = activities ? Visibility.Visible : Visibility.Collapsed;
+        DropsScrollViewer.Visibility = activities ? Visibility.Collapsed : Visibility.Visible;
+        CloudLightBlizzard.Controls.WorkspaceSections.Show(this, section);
+        foreach (var tab in WorkspaceNavigation.Children.OfType<RadioButton>())
+        {
+            if (tab.Tag as string == "games")
+                tab.Visibility = _platform == DropsPlatform.Twitch ? Visibility.Visible : Visibility.Collapsed;
+            if (tab.Tag as string == "queue")
+                tab.Visibility = _platform == DropsPlatform.Twitch ? Visibility.Visible : Visibility.Collapsed;
+            if (tab.Tag as string == "automation")
+                tab.Visibility = _platform is DropsPlatform.Twitch or DropsPlatform.Bilibili ? Visibility.Visible : Visibility.Collapsed;
+            if (tab.Tag as string == "advanced")
+                tab.Visibility = _platform == DropsPlatform.Soop ? Visibility.Visible : Visibility.Collapsed;
+            if (tab.Tag as string == "settings") tab.Content = _platform == DropsPlatform.Twitch ? "基础偏好" : "观看配置";
+            tab.IsChecked = tab.Tag as string == section;
+        }
+        PlatformSettingsFooter.Visibility = section is "settings" or "games" or "automation" or "advanced"
+            ? Visibility.Visible : Visibility.Collapsed;
+        DropsScrollViewer.ScrollToTop();
+        UpdateDraftHint();
+    }
+
+    private void OnWorkspaceChanged(object sender, RoutedEventArgs e)
+    {
+        if (sender is RadioButton { Tag: string section } && WorkspaceNavigation is not null)
+            ShowWorkspace(section);
+    }
+
+    private void UpdateDraftHint()
+    {
+        if (PlatformDraftHint is not null)
+            PlatformDraftHint.Text = _settingsDrafts.Contains(_platform) || _platform == DropsPlatform.Soop && _vm?.SoopCampaigns.Dirty == true || _platform == DropsPlatform.Bilibili && (_vm?.BilibiliDetails.SettingsDirty == true || BilibiliNotifierUrlBox.Password.Length > 0)
+                ? "有未保存的更改 · 切换页面仍会保留，点击保存后应用。"
+                : "设置已同步 · 自动启动选项即时保存，其余更改点击保存后应用。";
+    }
+
+    private void OnNotifierDraftChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_populatingSettings) UpdateDraftHint();
+    }
+
+    private async void OnCancelTwitchAuthorization(object sender, RoutedEventArgs e) =>
+        await RunButtonAsync(sender, () => StopPlatformAsync(DropsPlatform.Twitch));
+
+    private async void OnRenewTwitchAuthorization(object sender, RoutedEventArgs e) =>
+        await RunButtonAsync(sender, RenewTwitchAuthorizationAsync);
+
+    private int _authorizationRevision;
+    private async Task RenewTwitchAuthorizationAsync()
+    {
+        var revision = Interlocked.Increment(ref _authorizationRevision);
+        if (_vm is null || _shutdownStarted) return;
+        await StopPlatformAsync(DropsPlatform.Twitch, preserveAuthorizationRevision: true);
+        if (_shutdownStarted || revision != Volatile.Read(ref _authorizationRevision)) return;
+        // BeginTwitchLogin clears the previous device code; login uses the existing worker protocol.
+        _vm.BeginTwitchLogin();
+        try { await _vm.RequestAsync(DropsPlatform.Twitch, "login", new { continueWatching = _main?.Settings.AutoStartTwitch == true }); await LoadPlatformAsync(DropsPlatform.Twitch); }
+        catch (Exception ex) { _vm.SetTwitchTemporaryNetworkFailure(ex.Message); }
+    }
     private const string SoopInventoryUrl = "https://drops.sooplive.com/inventory";
     private const string TwitchInventoryUrl = "https://www.twitch.tv/drops/inventory";
     private MainViewModel? _main;
@@ -27,7 +119,6 @@ public partial class DropsPage : UserControl
     private readonly Dictionary<DropsPlatform, long> _logVisibleRevisions = Enum.GetValues<DropsPlatform>()
         .ToDictionary(platform => platform, _ => 0L);
     private readonly SemaphoreSlim _logStartGate = new(1, 1);
-    private readonly HashSet<string> _twitchClaimsInProgress = new(StringComparer.Ordinal);
     private CancellationTokenSource? _bilibiliQrPollingCts;
     private Task? _bilibiliQrPollingTask;
     private bool _shutdownStarted;
@@ -42,6 +133,25 @@ public partial class DropsPage : UserControl
     public DropsPage()
     {
         InitializeComponent();
+        ConnectVisualWorkspaces();
+        SizeChanged += (_, _) =>
+        {
+            var compact = ActualHeight < 620;
+            DropsPageHeader.IsCompact = compact;
+            DropsLayout.Margin = compact ? new Thickness(18, 10, 18, 10) : new Thickness(24, 22, 24, 16);
+            PlatformTabsBar.Margin = new Thickness(0, 0, 0, 6);
+            var narrowTabs = ActualWidth < 860;
+            PlatformTabsBar.ColumnDefinitions[0].Width = narrowTabs ? new GridLength(0) : new GridLength(160);
+            PlatformPageTitle.Visibility = narrowTabs ? Visibility.Collapsed : Visibility.Visible;
+            TwitchIntro.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+            TwitchLoginCard.Padding = new Thickness(12,8,12,8);
+            TwitchWorkspace.TwitchOverview.ApplyCompact(compact);
+            foreach (var tab in WorkspaceNavigation.Children.OfType<RadioButton>())
+            {
+                tab.MinHeight = compact ? 30 : 40;
+                tab.Padding = compact ? new Thickness(10, 4, 10, 4) : new Thickness(16, 8, 16, 8);
+            }
+        };
         TrackSettingsDrafts(DropsPlatform.Soop, "SoopChannelMode", "SoopManualChannel", "SoopPriorityMission",
             "SoopPreferredChannel", "SoopAutoClaim", "SoopLowBandwidth", "SoopHangWithoutMissions",
             "SoopMissionInterval", "SoopInventoryInterval", "SoopChannelInterval", "SoopReauthInterval");
@@ -62,7 +172,7 @@ public partial class DropsPage : UserControl
 
     private void TrackSettingsDrafts(DropsPlatform platform, params string[] names)
     {
-        void Changed() { if (!_populatingSettings) _settingsDrafts.Add(platform); }
+        void Changed() { if (!_populatingSettings) { _settingsDrafts.Add(platform); UpdateDraftHint(); } }
         foreach (var name in names)
             switch (FindName(name))
             {
@@ -75,12 +185,17 @@ public partial class DropsPage : UserControl
 
     public void Initialize(MainViewModel main)
     {
+        CloudLightBlizzard.Services.Visuals.VisualImageCache.ConfigureNetwork(main.Settings);
         _main = main;
         _logTail = new PlatformLogTailService(main.DropsLogSession);
         _logTail.Changed += OnLogTailChanged;
         _vm = new DropsViewModel(main.DropsHost);
-        _vm.TwitchPriorityGames.CollectionChanged += (_, _) => { if (!_populatingSettings) _settingsDrafts.Add(DropsPlatform.Twitch); };
-        _vm.TwitchExcludedGames.CollectionChanged += (_, _) => { if (!_populatingSettings) _settingsDrafts.Add(DropsPlatform.Twitch); };
+        _vm.TwitchInventory.ConfigureDisplay(main.Settings);
+        _vm.SoopCampaigns.ConfigureDisplay(main.Settings);
+        _vm.TwitchInventory.DisplaySortChanged=SaveTwitchDisplaySort;
+        _vm.TwitchPriorityGames.CollectionChanged += (_, _) => { if (!_populatingSettings) { _settingsDrafts.Add(DropsPlatform.Twitch); UpdateDraftHint(); } };
+        _vm.TwitchExcludedGames.CollectionChanged += (_, _) => { if (!_populatingSettings) { _settingsDrafts.Add(DropsPlatform.Twitch); UpdateDraftHint(); } };
+        _vm.BilibiliDetails.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(BilibiliDropsViewModel.SettingsDirty)) UpdateDraftHint(); };
         _vm.BilibiliDetails.ConfigureCommands(new(
             ScanQrLogin: StartBilibiliQrLoginAsync,
             CancelQr: CancelBilibiliQrAsync,
@@ -126,6 +241,7 @@ public partial class DropsPage : UserControl
         _vm.RefreshTemporalStatus(DateTimeOffset.Now);
         _retryDisplayTimer.Start();
         _initialized = true;
+        ShowWorkspace("overview");
     }
 
     public void StartAutomaticPlatforms()
@@ -374,7 +490,7 @@ public partial class DropsPage : UserControl
         TwitchTrayNotifications.IsChecked = Bool(settings, "tray_notifications", true);
         TwitchBadgesEmotes.IsChecked = Bool(settings, "enable_badges_emotes");
         TwitchAvailableDrops.IsChecked = Bool(settings, "available_drops_check");
-        TwitchAutoClaim.IsChecked = Bool(settings, "auto_claim_drops", true);
+        TwitchAutoClaim.IsChecked = Bool(settings, "auto_claim_drops", false);
         PopulateTwitchGames(state, settings);
         }
         finally { _populatingSettings = false; }
@@ -473,21 +589,11 @@ public partial class DropsPage : UserControl
         if (_shutdownStarted || !_initialized || sender is not RadioButton { Tag: string tag } || !Enum.TryParse(tag, out DropsPlatform platform)) return;
         _platform = platform;
         _vm?.SelectPlatform(platform);
+        ShowWorkspace(_workspaceSections.GetValueOrDefault(platform, "overview"));
         await EnsureLogTailStartedAsync();
         if (_logTail is not null) await _logTail.RefreshAsync(platform);
         RenderLogBuffer();
         await LoadPlatformAsync(platform);
-    }
-
-    private async void OnOpenPlatform(object sender, RoutedEventArgs e)
-    {
-        if (_shutdownStarted) return;
-        if (sender is not Button { Tag: string tag } || !Enum.TryParse(tag, out DropsPlatform platform)) return;
-        if (platform == DropsPlatform.Soop) SoopTab.IsChecked = true;
-        else if (platform == DropsPlatform.YouTube) YouTubeTab.IsChecked = true;
-        else if (platform == DropsPlatform.Twitch) TwitchTab.IsChecked = true;
-        else BilibiliTab.IsChecked = true;
-        if (_platform == platform) await LoadPlatformAsync(platform);
     }
 
     private async void OnStart(object sender, RoutedEventArgs e)
@@ -536,6 +642,7 @@ public partial class DropsPage : UserControl
 
     private void OnShowDropsLog(object sender, RoutedEventArgs e)
     {
+        ShowWorkspace("logs");
         LogTextBox.BringIntoView();
         LogTextBox.ScrollToEnd();
     }
@@ -546,7 +653,7 @@ public partial class DropsPage : UserControl
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
             uri.Host is not ("www.twitch.tv" or "play.sooplive.com" or "live.bilibili.com" or "www.youtube.com" or "youtube.com"))
         {
-            ShowInfo("当前尚未确认直播间；SOOP 多账号可先选中账号。", "打开直播间");
+            ShowInfo(_platform==DropsPlatform.Twitch?"当前尚未确认合资格频道，尚未开始有效观看。可在活动页选择在线频道。":"当前尚未确认直播间；SOOP 多账号可先选中账号。", "打开直播间");
             return;
         }
         try { Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true }); }
@@ -623,8 +730,9 @@ public partial class DropsPage : UserControl
             });
     }
 
-    private async Task StopPlatformAsync(DropsPlatform platform)
+    private async Task StopPlatformAsync(DropsPlatform platform, bool preserveAuthorizationRevision = false)
     {
+        if (platform == DropsPlatform.Twitch && !preserveAuthorizationRevision) Interlocked.Increment(ref _authorizationRevision);
         if (_shutdownStarted || _vm == null) return;
         if (platform == DropsPlatform.Soop) _vm.StopSoopByUser();
         if (platform == DropsPlatform.Twitch) _vm.StopTwitchByUser();
@@ -750,9 +858,17 @@ public partial class DropsPage : UserControl
     private async void OnQuickStartAction(object sender, RoutedEventArgs e)
     {
         if (_vm == null || sender is not Button { Tag: string action }) return;
+        ShowWorkspace(action switch
+        {
+            "soop_add_account" or "soop_start" or "youtube_account" => "accounts",
+            "soop_settings" or "youtube_browser" or "twitch_settings" or "bilibili_settings" => "settings",
+            "youtube_channel" or "bilibili_room" => "activities",
+            _ => "overview",
+        });
         switch (action)
         {
             case "soop_add_account":
+                SoopAddAccountExpander.IsExpanded = true;
                 SoopAccountsCard.BringIntoView();
                 SoopUserId.Focus();
                 break;
@@ -846,11 +962,11 @@ public partial class DropsPage : UserControl
         if (_vm == null) return;
         try
         {
-            await _vm.RequestAsync(DropsPlatform.Soop, "save_settings", new { settings = new Dictionary<string, object?>
+            var soopQueueSettings = _vm.SoopCampaigns.SettingsPayload();
+            foreach (var item in new Dictionary<string, object?>
             {
                 ["channel_mode"] = SelectedTag(SoopChannelMode, "smart"),
                 ["manual_input"] = SoopManualChannel.Text.Trim(),
-                ["priority_mission_id"] = SelectedTag(SoopPriorityMission, "auto"),
                 ["preferred_bjid"] = string.IsNullOrWhiteSpace(SoopPreferredChannel.Text) ? "owesports" : SoopPreferredChannel.Text.Trim(),
                 ["auto_claim_enabled"] = SoopAutoClaim.IsChecked == true,
                 ["low_bandwidth_mode"] = SoopLowBandwidth.IsChecked == true,
@@ -859,8 +975,11 @@ public partial class DropsPage : UserControl
                 ["inventory_poll_interval"] = ParseInt(SoopInventoryInterval, 300),
                 ["channel_refresh_interval"] = ParseInt(SoopChannelInterval, 300),
                 ["reauth_retry_interval"] = ParseInt(SoopReauthInterval, 300),
-            }});
+            }) soopQueueSettings[item.Key] = item.Value;
+            await _vm.RequestAsync(DropsPlatform.Soop, "save_settings", new { settings = soopQueueSettings });
+            _vm.SoopCampaigns.Saved();
             _settingsDrafts.Remove(DropsPlatform.Soop);
+            UpdateDraftHint();
             await LoadPlatformAsync(DropsPlatform.Soop);
             _vm.ReportMessage(DropsPlatform.Soop, "SOOP 设置已保存并应用。", "成功");
         }
@@ -1119,6 +1238,7 @@ public partial class DropsPage : UserControl
                 ["check_interval"] = ParseInt(YouTubeInterval, 300),
             }});
             _settingsDrafts.Remove(DropsPlatform.YouTube);
+            UpdateDraftHint();
             await LoadPlatformAsync(DropsPlatform.YouTube);
             _vm.ReportMessage(DropsPlatform.YouTube, "YouTube 设置已保存并应用。", "成功");
         }
@@ -1301,6 +1421,7 @@ public partial class DropsPage : UserControl
 
     private async void OnTwitchLogout(object sender, RoutedEventArgs e)
     {
+        Interlocked.Increment(ref _authorizationRevision);
         await RunButtonAsync(sender, async () =>
         {
         if (_vm == null || !_vm.CanClearTwitchLogin ||
@@ -1328,6 +1449,13 @@ public partial class DropsPage : UserControl
         if (_vm == null || _vm.IsTwitchLoginInProgress || _vm.IsClearingTwitchLogin) return;
         try
         {
+            if (!_vm.IsTwitchCoreAvailable)
+            {
+                var rechecked = await _vm.RequestAsync(DropsPlatform.Twitch, "retry_core");
+                _vm.ApplyState(DropsPlatform.Twitch, rechecked);
+                PopulateSettings(DropsPlatform.Twitch, rechecked);
+                return;
+            }
             await _vm.RequestAsync(DropsPlatform.Twitch, "ssl_check");
             if (_vm.IsTwitchLoggedIn)
             {
@@ -1342,6 +1470,23 @@ public partial class DropsPage : UserControl
         }
         catch (Exception ex) { _vm.SetTwitchFailure(ex.Message); }
             });
+    }
+
+    private async void OnRepairTwitchSettings(object sender, RoutedEventArgs e)
+    {
+        if (_vm == null || MessageBox.Show(
+            "未找到可恢复的有效配置。是否先保存并校验损坏文件的原始备份，再恢复默认设置？\n\nSession/Cookies 不会清除。优先/排除游戏、语言、观看模式、连接质量等需要重新确认；自动领取将关闭。全局代理设置不变。",
+            "恢复 Twitch 配置", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        await RunButtonAsync(sender, async () =>
+        {
+            try
+            {
+                var repaired = await _vm.RequestAsync(DropsPlatform.Twitch, "repair_settings", new { confirmDefaults = true });
+                _vm.ApplyState(DropsPlatform.Twitch, repaired);
+                PopulateSettings(DropsPlatform.Twitch, repaired);
+            }
+            catch (Exception ex) { _vm.ReportMessage(DropsPlatform.Twitch, ex.Message, "配置恢复失败"); }
+        });
     }
 
     private void OnSoopRetryNow(object sender, RoutedEventArgs e) => _vm?.RetrySoopNow();
@@ -1842,6 +1987,7 @@ public partial class DropsPage : UserControl
                 ["language"] = SelectedTag(TwitchLanguage, "简体中文"),
             }});
             _settingsDrafts.Remove(DropsPlatform.Twitch);
+            UpdateDraftHint();
             await LoadPlatformAsync(DropsPlatform.Twitch);
             _vm.ReportMessage(DropsPlatform.Twitch, "Twitch 设置已保存并应用。", "成功");
         }
@@ -1875,36 +2021,8 @@ public partial class DropsPage : UserControl
     private async void OnClaimTwitchDrop(object sender, RoutedEventArgs e)
     {
         if (_vm == null || sender is not Button { DataContext: DropsRow row }) return;
-        if (!_twitchClaimsInProgress.Add(row.Id)) return;
-        if (!row.TryBeginTwitchClaim())
-        {
-            _twitchClaimsInProgress.Remove(row.Id);
-            return;
-        }
-
-        try
-        {
-            var result = await _vm.RequestAsync(
-                DropsPlatform.Twitch, "claim_drop", new { id = row.Id });
-            if (result.TryGetProperty("state", out var state) && state.ValueKind == JsonValueKind.Object)
-            {
-                _vm.ApplyState(DropsPlatform.Twitch, state);
-                PopulateSettings(DropsPlatform.Twitch, state);
-            }
-
-            var status = Text(result, "status");
-            if (status is not ("claimed" or "already_claimed"))
-                ShowInfo("Twitch 奖励领取失败，请稍后重试。", "领取奖励");
-        }
-        catch
-        {
-            ShowInfo("Twitch 奖励领取失败，请稍后重试。", "领取奖励");
-        }
-        finally
-        {
-            row.EndTwitchClaim();
-            _twitchClaimsInProgress.Remove(row.Id);
-        }
+        var reward=FindTwitchReward(row.Id);
+        if(reward is not null)await ClaimTwitchRewardAsync(reward);
     }
 
     private void RefreshTwitchGameChoices()
@@ -2080,7 +2198,7 @@ public partial class DropsPage : UserControl
             }));
             return;
         }
-        if (message.Name is "drop" or "current_channel" or "channel" or "refresh_completed")
+        if (message.Name is "state" or "drop" or "current_channel" or "channel" or "refresh_completed" || message.Name=="status"&&!Bool(message.Payload,"running"))
         {
             RefreshTwitchStateFromEvent();
             return;

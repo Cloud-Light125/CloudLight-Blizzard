@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Net;
 using System.IO.Compression;
 using System.Net.Http;
@@ -33,6 +33,24 @@ public static class FeatureSelfTest
         UpdateDownloadService.SelfTestDownloadRoot.Value = Path.Combine(workspace, "isolated-updates");
         try
         {
+            if (string.Equals(test, "packaged-workers", StringComparison.OrdinalIgnoreCase))
+            {
+                PackagedWorkersSelfTest.RunAsync(outputRoot, report).GetAwaiter().GetResult();
+                report.AppendLine("OVERALL: PASS");
+                return;
+            }
+            if (string.Equals(test, "twitch-audit", StringComparison.OrdinalIgnoreCase))
+            {
+                TwitchAuditSelfTest.RunAsync(outputRoot, report).GetAwaiter().GetResult();
+                report.AppendLine("OVERALL: PASS");
+                return;
+            }
+            if (string.Equals(test, "twitch-network", StringComparison.OrdinalIgnoreCase))
+            {
+                TwitchProxySelfTest.RunAsync(outputRoot, report).GetAwaiter().GetResult();
+                report.AppendLine("OVERALL: PASS");
+                return;
+            }
             if (string.Equals(test, "exit-safety", StringComparison.OrdinalIgnoreCase))
             {
                 ExitLifecycleSelfTest.Run(report);
@@ -46,6 +64,7 @@ public static class FeatureSelfTest
                 RunAccountSnapshotTest(workspace, report);
                 RunAccountSwitchOrderTest(report).GetAwaiter().GetResult();
                 RunLoginVerificationTest(report);
+                RunAppPathsMigrationTest(workspace, report);
                 report.AppendLine("OVERALL: PASS");
                 return;
             }
@@ -83,6 +102,7 @@ public static class FeatureSelfTest
             }
             if (string.Equals(test, "region-verified", StringComparison.OrdinalIgnoreCase))
             {
+                RunGameLocatorTest(workspace, report);
                 RunVerifiedDifferenceRegionTest(workspace, report).GetAwaiter().GetResult();
                 RunRegionMaintenanceTests(workspace, report).GetAwaiter().GetResult();
                 report.AppendLine("OVERALL: PASS");
@@ -112,6 +132,13 @@ public static class FeatureSelfTest
                 report.AppendLine("OVERALL: PASS");
                 return;
             }
+            if (string.Equals(test,"snapshot-deletion",StringComparison.OrdinalIgnoreCase))
+            {
+                SnapshotDeletionSelfTest.Run(workspace,report);
+                report.AppendLine("OVERALL: PASS");
+                return;
+            }
+            RunGameLocatorTest(workspace, report);
             RunAccountSnapshotTest(workspace, report);
             RunLoginVerificationTest(report);
             RunTwitchConnectionStateTest(report);
@@ -127,6 +154,7 @@ public static class FeatureSelfTest
             RunAccountPreferenceTest(workspace, report);
             RunAppPathsMigrationTest(workspace, report);
             RunProductizationTests(workspace, report).GetAwaiter().GetResult();
+            SnapshotDeletionSelfTest.Run(workspace,report);
             report.AppendLine("OVERALL: PASS");
         }
         catch (Exception ex)
@@ -141,6 +169,27 @@ public static class FeatureSelfTest
             RegionSwitchLog.FileOverride = null;
             try { Directory.Delete(workspace, true); } catch { }
         }
+    }
+
+    private static void RunGameLocatorTest(string workspace, StringBuilder report)
+    {
+        var game = Path.Combine(workspace, "Overwatch locator", "安装目录");
+        Directory.CreateDirectory(Path.Combine(game, "_retail_"));
+        File.WriteAllText(Path.Combine(game, "_retail_", "Overwatch.exe"), "isolated executable");
+        var local = Path.Combine(workspace, "locator-local");
+        var roaming = Path.Combine(workspace, "locator-roaming");
+        Directory.CreateDirectory(local);
+        var file = Path.Combine(local, "Battle.net.config");
+        var paths = new BattleNetPaths(local, roaming);
+        foreach (var path in new[] { game, game.Replace('\\', '/') })
+        {
+            File.WriteAllText(file, "\u001aV\n\u001d" + path + "\u0012\u0002kr\u0018\u0002", Encoding.UTF8);
+            Assert(string.Equals(OverwatchGameLocator.Detect(paths), game, StringComparison.OrdinalIgnoreCase),
+                "binary Agent path surrounded by protobuf fields resolves the validated retail game root");
+        }
+        File.WriteAllText(file, JsonSerializer.Serialize(new { InstallPath = game }));
+        Assert(OverwatchGameLocator.Detect(paths) == game, "JSON game path remains compatible");
+        report.AppendLine("Game locator: PASS (binary tags, forward/back slashes, spaces/Unicode, retail executable, JSON compatibility)");
     }
 
     private static void RunAccountSnapshotTest(string workspace, StringBuilder report)
@@ -1813,11 +1862,11 @@ public static class FeatureSelfTest
         var legacyNavigationPath = Path.Combine(workspace, "legacy-navigation-settings.json");
         File.WriteAllText(legacyNavigationPath, "{\"LastMainSection\":\"overview\"}");
         var legacyNavigation = AppSettings.LoadFrom(legacyNavigationPath);
-        Assert(legacyNavigation.LastMainSection == "accounts" &&
+        Assert(legacyNavigation.LastMainSection == "overview" &&
                AppSettings.NormalizeMainSection("not-a-page") == "accounts" &&
                legacyNavigation.SoopUseProxy && legacyNavigation.YouTubeUseProxy &&
                legacyNavigation.TwitchUseProxy && !legacyNavigation.BilibiliUseProxy,
-            "legacy settings keep prior Drops proxy defaults and removed navigation falls back safely");
+            "legacy settings keep prior Drops proxy defaults and overview resolves to a supported page");
         var legacyBetaPath = Path.Combine(workspace, "legacy-beta-settings.json");
         File.WriteAllText(legacyBetaPath,
             "{\"EnableProxy\":true,\"ProxyUrl\":\"http://127.0.0.1:7897\",\"CloseToTray\":false,\"UpdateChannel\":\"Beta\"}");
@@ -1864,7 +1913,10 @@ public static class FeatureSelfTest
         Directory.CreateDirectory(Path.Combine(oldRoot, "logs"));
         Directory.CreateDirectory(Path.Combine(oldRoot, "region-switch", "generations", "g1"));
         File.WriteAllText(Path.Combine(oldRoot, "settings.json"), "{\"DarkMode\":true}");
-        File.WriteAllText(Path.Combine(oldRoot, "accounts", "42", "meta.json"), "{}");
+        File.WriteAllText(Path.Combine(oldRoot, "accounts", "42", "meta.json"),
+            JsonSerializer.Serialize(new AccountProfileMeta(42, "Fixture#42", DateTime.UtcNow)));
+        Directory.CreateDirectory(Path.Combine(oldRoot, "accounts", "42", "BattleNet"));
+        File.WriteAllText(Path.Combine(oldRoot, "accounts", "42", "BattleNet", "Battle.net.config"), "fixture");
         File.WriteAllText(Path.Combine(oldRoot, "logs", "account-switch.log"), "ok");
         File.WriteAllText(Path.Combine(oldRoot, "region-switch", "active-generation.json"), "{}");
         File.WriteAllText(Path.Combine(oldRoot, "region-switch", "generations", "g1", "pair.json"), "{}");
@@ -2165,7 +2217,9 @@ public static class FeatureSelfTest
         File.WriteAllText(Path.Combine(game, "Overwatch.exe"), "stable executable");
         File.WriteAllText(Path.Combine(game, "region.dat"), "CN");
         File.WriteAllText(Path.Combine(game, ".build.info"), "build-1");
-        var manager = new OverwatchRegionManager(storeRoot, () => false, 0);
+        var battleNetRunning = false;
+        var manager = new OverwatchRegionManager(storeRoot, () => false, 0,
+            processRunning: name => name == "Battle.net" && battleNetRunning);
         Assert(await manager.StartPreparationAsync(game, GameRegion.China) == RegionBackupState.Preparing,
             "productization fixture starts source capture");
         File.WriteAllText(Path.Combine(game, "region.dat"), "INT");
@@ -2320,6 +2374,13 @@ public static class FeatureSelfTest
             "stale switch plan is revalidated and stops before changing files or active generation");
         File.WriteAllText(Path.Combine(game, "region.dat"), "INT");
 
+        battleNetRunning = true;
+        var runningClientBlocked = false;
+        try { await manager.ExecuteSwitchPlanAsync(game, plan); }
+        catch (InvalidDataException) { runningClientBlocked = true; }
+        Assert(runningClientBlocked && File.ReadAllText(Path.Combine(game, "region.dat")) == "INT",
+            "client starting after preview blocks execution before any isolated game file is changed");
+        battleNetRunning = false;
         var executed = await manager.ExecuteSwitchPlanAsync(game, plan);
         Assert(executed.Outcome == RegionSwitchOutcome.Success && File.ReadAllText(Path.Combine(game, "region.dat")) == "CN",
             "executor applies the exact preview plan after confirmation");
@@ -2335,14 +2396,31 @@ public static class FeatureSelfTest
         var current = withHistory.Single(item => item.IsActive);
         Assert(!historical.IsActive && current.IsActive,
             "only the newest generation is marked as current");
+        var previousDeleteBlocked = false;
+        try { snapshots.Delete(generationId); }
+        catch (InvalidOperationException) { previousDeleteBlocked = true; }
+        Assert(previousDeleteBlocked, "immediate predecessor remains protected for recovery");
+
+        File.WriteAllText(Path.Combine(game, "region.dat"), "CN");
+        await manager.StartPreparationAsync(game, GameRegion.China);
+        File.WriteAllText(Path.Combine(game, "region.dat"), "INT");
+        Assert(await manager.ContinuePreparationAsync(game) == RegionBackupState.Ready,
+            "third verified generation advances the rollback pointer");
         Assert(snapshots.Delete(generationId) && !snapshots.List().Any(item => item.GenerationId == generationId),
-            "historical snapshot can be deleted while current snapshot remains protected");
+            "old unreferenced history can be deleted while the current and previous snapshots stay protected");
 
         report.AppendLine("TEST 12 snapshots and switch preview: PASS (direct state/listing, missing/corrupt/expired, legacy-file ignore, delete safety, historical deletion, read-only preview, shared plan, disk and invalid snapshot blockers)");
     }
 
     private static async Task RunDiagnosticsAndNotificationTests(string workspace, StringBuilder report)
     {
+        foreach (var state in new[] { RegionBackupState.Empty, RegionBackupState.Preparing })
+            Assert(DiagnosticService.SnapshotAvailabilitySeverity(new RegionSnapshotStatus { State = state }) == DiagnosticSeverity.Info,
+                "a new or unfinished snapshot is information, not evidence of damaged user data");
+        Assert(DiagnosticService.SnapshotAvailabilitySeverity(new RegionSnapshotStatus {
+                   State = RegionBackupState.Ready, SwitchEligibility = RegionSwitchEligibility.BackupUnavailable }) == DiagnosticSeverity.Error &&
+               DiagnosticService.SnapshotAvailabilitySeverity(new RegionSnapshotStatus { State = RegionBackupState.Error }) == DiagnosticSeverity.Error,
+            "an unavailable ready snapshot or corrupted snapshot remains an error");
         const string secretDetails = "Authorization: Bearer abcdef\n" +
             "ProxyUrl=http://user:password@127.0.0.1:7897\n" +
             "token=abcdef\naccess_token=abcdef\nrefresh_token=abcdef\n" +

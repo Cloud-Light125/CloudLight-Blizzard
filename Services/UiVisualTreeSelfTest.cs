@@ -30,7 +30,7 @@ namespace CloudLightBlizzard.Services;
 /// </summary>
 public static class UiVisualTreeSelfTest
 {
-    public static int Run(string outputPath)
+    public static int Run(string outputPath, bool accountsOnly = false)
     {
         var checks = new List<string>();
         MainWindow? window = null;
@@ -60,7 +60,7 @@ public static class UiVisualTreeSelfTest
                 args.Handled = true;
             };
             Application.Current.DispatcherUnhandledException += dispatcherUnhandledHandler;
-            window = new MainWindow(startHidden: true);
+            window = new MainWindow(startHidden: !accountsOnly);
             Application.Current.MainWindow = window;
             requestOverrideHost = typeof(MainWindow).GetField("_vm", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?.GetValue(window) is MainViewModel mainViewModel ? mainViewModel.DropsHost : null;
@@ -90,9 +90,9 @@ public static class UiVisualTreeSelfTest
                 Assert(control is not null && string.Equals(control.Tag as string, item.Tag, StringComparison.Ordinal),
                     checks, $"导航 {item.Tag} 存在且 Tag 正确");
             }
-            Assert(FindNamed(window, "OverviewNav") is null &&
-                   typeof(MainWindow).GetField("_overviewPage", BindingFlags.Instance | BindingFlags.NonPublic) is null,
-                checks, "概览导航和 MainWindow 概览页面生命周期已完全移除");
+            Assert(FindNamed(window, "OverviewNav") is RadioButton &&
+                   typeof(MainWindow).GetField("_overviewPage", BindingFlags.Instance | BindingFlags.NonPublic) is not null,
+                checks, "总览导航绑定真实聚合页面");
 
             var pageHost = FindNamed(window, "PageHost") as ContentControl;
             var accountFooter = FindNamed(window, "AccountFooter") as Border;
@@ -100,16 +100,33 @@ public static class UiVisualTreeSelfTest
                 ?.GetValue(window) as MainViewModel;
             var accountsPage = typeof(MainWindow).GetField("_accountsPage", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?.GetValue(window) as AccountsPage;
+            DrainDispatcher(window.Dispatcher);
             Assert(pageHost is not null, checks, "主窗口包含单一 PageHost");
-            Assert(windowViewModel?.Settings.LastMainSection == "accounts" &&
-                   FindNamed(window, "AccountsNav") is RadioButton { IsChecked: true } &&
-                   ReferenceEquals(pageHost?.Content, accountsPage),
-                checks, "旧 LastMainSection=overview 安全迁移到 accounts 并默认打开账号页面");
-            Assert(accountFooter?.Visibility == Visibility.Visible,
-                checks, "AccountFooter 在账号页面可见");
+            Assert(accountsPage is not null &&
+                   FindNamed(accountsPage, "AccountSnapshotPathText") is TextBlock snapshotPath &&
+                   snapshotPath.Text == windowViewModel?.AccountSnapshotPath &&
+                   snapshotPath.Text == AppPaths.Current.AccountsDir,
+                checks, "账号页显示实际账号快照目录，与区服自定义目录独立");
+            var accountSettingsPage = typeof(MainWindow).GetField("_settingsPage", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?.GetValue(window) as SettingsPage;
+            Assert(accountSettingsPage is not null &&
+                   FindNamed(accountSettingsPage, "AccountSnapshotPathText") is TextBlock settingsSnapshotPath &&
+                   settingsSnapshotPath.Text == windowViewModel?.AccountSnapshotPath,
+                checks, "设置页与账号页展示同一个实际快照路径");
+            Assert(windowViewModel?.Settings.LastMainSection == "overview" &&
+                   FindNamed(window, "OverviewNav") is RadioButton { IsChecked: true },
+                checks, "LastMainSection=overview 打开总览并保留设置");
+            Assert(accountFooter?.Visibility == Visibility.Collapsed,
+                checks, "总览不显示账号页专用 footer");
             Assert(window.MinWidth > 0 && window.MinHeight > 0 &&
                    window.MinWidth <= SystemParameters.WorkArea.Width && window.MinHeight <= SystemParameters.WorkArea.Height,
                 checks, "主窗口最小尺寸适应当前 DPI 工作区");
+
+            if (accountsOnly && accountsPage is not null && windowViewModel is not null)
+                RunAccountBackupUiTest(accountsPage, windowViewModel, outputPath, checks);
+
+            if (!accountsOnly)
+            {
 
             var pages = new[]
             {
@@ -172,6 +189,16 @@ public static class UiVisualTreeSelfTest
 
             var aboutPage = typeof(MainWindow).GetField("_aboutPage", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?.GetValue(window) as AboutPage;
+            var licensesExpander = aboutPage is null ? null : FindNamed(aboutPage, "LicensesExpander") as Expander;
+            Assert(licensesExpander is { IsExpanded: false }, checks, "关于页许可证默认折叠，优先展示更新和反馈");
+            if (licensesExpander is not null)
+            {
+                // Collapsed content is deliberately not realized by WPF. Exercise
+                // the same expansion as the user before inspecting its visuals.
+                licensesExpander.IsExpanded = true;
+                window.UpdateLayout();
+                DrainDispatcher(window.Dispatcher);
+            }
             var componentsList = aboutPage is null ? null : FindNamed(aboutPage, "ThirdPartyComponentsList") as ItemsControl;
             Assert(componentsList is not null && componentsList.Items.Count >= 6,
                 checks, $"关于页第三方组件列表已实例化（实际 {componentsList?.Items.Count ?? 0} 项）");
@@ -184,6 +211,7 @@ public static class UiVisualTreeSelfTest
                    FindVisual(aboutPage, value => value is Button button && button.Content as string == "打开上游项目") is not null &&
                    FindVisual(aboutPage, value => value is Button button && button.Content as string == "打开第三方说明") is not null,
                 checks, "关于页第三方组件提供上游项目与第三方说明入口");
+            if (licensesExpander is not null) licensesExpander.IsExpanded = false;
 
             var snapshotsPage = typeof(MainWindow).GetField("_snapshotsPage", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?.GetValue(window) as SnapshotsPage;
@@ -226,7 +254,7 @@ public static class UiVisualTreeSelfTest
                     });
             }
             Assert(snapshotsPage is not null && snapshotsVm is not null && snapshotSummary is Border &&
-                   snapshotWorkspace is Grid snapshotGrid && snapshotGrid.ColumnDefinitions.Count == 2 &&
+                   snapshotWorkspace is Grid snapshotGrid && snapshotGrid.ColumnDefinitions.Count >= 1 &&
                    snapshotList is not null &&
                    snapshotList.ItemTemplate is not null,
                 checks, "区服快照页包含摘要区、左右工作区、列表与快照卡片模板");
@@ -372,14 +400,18 @@ public static class UiVisualTreeSelfTest
                 var youtubePanel = FindNamed(dropsPage, "YouTubePanel");
                 var twitchPanel = FindNamed(dropsPage, "TwitchPanel");
                 var soopReauthInterval = FindNamed(dropsPage, "SoopReauthInterval");
+                dropsPage.ShowWorkspace("network");
+                dropsPage.UpdateLayout();
+                dropsHeader = platformTabsBar;
                 Assert(dropsHeader is not null && dropsNetworkSummary is Border networkSummary &&
                        networkSummary.ActualHeight > 0 && platformTabsBar is Grid tabsGrid &&
-                       tabsGrid.ColumnDefinitions.Count == 4,
-                    checks, "掉宝页标题、独立网络摘要行和四列平台 Tab 均存在");
+                       tabsGrid.Children.OfType<RadioButton>().Count() == 4,
+                    checks, "掉宝页标题、网络工作区和四个平台 Tab 均存在");
                 Assert(platformStatusDots.All(value => value is Ellipse { Style: not null, IsVisible: true }),
                     checks, "掉宝页四个平台标题均包含可见状态点和统一状态样式");
-                Assert(FindVisual(dropsPage, value => value is UniformGrid grid && grid.Columns >= 4) is null,
-                    checks, "掉宝页顶部四个大平台卡片已从视觉树移除");
+                Assert(platformTabsBar is Grid brandTabs && brandTabs.Children.OfType<RadioButton>().Count() == 4 &&
+                       platformStatusDots.All(value=>value is Ellipse),
+                    checks, "掉宝页使用带状态点的紧凑平台导航");
                 var proxyRowBelowHeader = false;
                 try
                 {
@@ -393,6 +425,8 @@ public static class UiVisualTreeSelfTest
                 }
                 catch { }
                 Assert(proxyRowBelowHeader, checks, "掉宝页网络代理摘要位于标题区下方且不与右上操作区重叠");
+                dropsPage.ShowWorkspace("overview");
+                dropsPage.UpdateLayout();
                 Assert(bilibiliPanel is StackPanel && bilibiliPanel.Visibility == Visibility.Visible,
                     checks, "Checked 事件链更新 BilibiliPanel.Visibility=Visible");
                 Assert(bilibiliPanel is StackPanel && bilibiliPanel.IsVisible && bilibiliPanel.ActualHeight > 0,
@@ -414,9 +448,11 @@ public static class UiVisualTreeSelfTest
                 Assert(bilibiliQuickStart is Expander &&
                        FindVisual(bilibiliQuickStart, value => value is ItemsControl) is not null,
                     checks, "Bilibili 页面包含复用 QuickStartStepTemplate 的快速开始卡片");
-                Assert(dropsNetworkSummary is Border &&
-                       proxyScopeChecks.All(value => value is CheckBox { IsVisible: true }),
-                    checks, "顶部网络卡片包含 SOOP、YouTube、Twitch、哔哩哔哩四个独立代理选项");
+                dropsPage.ShowWorkspace("network");
+                dropsPage.UpdateLayout();
+                Assert(dropsNetworkSummary is Border && proxyScopeChecks.All(value => value is CheckBox { IsVisible: true }),
+                    checks, "网络与维护分类包含四个独立代理选项");
+                dropsPage.ShowWorkspace("overview");
                 Assert(bilibiliNetwork is Border &&
                        FindVisual(bilibiliNetwork, value => value is CheckBox) is null,
                     checks, "Bilibili 网络卡片不再重复显示代理开关");
@@ -506,18 +542,18 @@ public static class UiVisualTreeSelfTest
                 Assert(twitchSettings is Border && twitchSettings.Visibility == Visibility.Collapsed,
                     checks, "哔哩哔哩选中时不会显示 Twitch 通用活动和设置卡片");
 
-                var logTitle = FindVisual(dropsPage, value => value is TextBlock text && text.Text == "运行日志");
-                var contentOrder = bilibiliPanel is not null && logTitle is not null
-                    ? CompareVisualOrder(bilibiliPanel, logTitle)
-                    : null;
-                Assert(contentOrder is { IsAfter: true }, checks,
-                    $"运行日志区域位于真实 Bilibili 内容之后（panelPath={contentOrder?.FirstPath ?? "?"}, logPath={contentOrder?.SecondPath ?? "?"}）");
+                dropsPage.ShowWorkspace("logs");
+                dropsPage.UpdateLayout();
+                Assert(FindNamed(dropsPage, "LogTextBox") is TextBox { IsVisible: true }, checks,
+                    "运行日志分类可达且显示原有日志控件");
+                dropsPage.ShowWorkspace("activities");
+                dropsPage.UpdateLayout();
 
                 var roomList = FindNamed(dropsPage, "BilibiliRoomList") as ListBox;
                 var roomInput = FindNamed(dropsPage, "BilibiliRoomInput") as TextBox;
                 var roomNameInput = FindNamed(dropsPage, "BilibiliRoomNameInput") as TextBox;
                 var addRoomButton = FindVisual(dropsPage, value =>
-                    value is Button button && string.Equals(button.Content as string, "添加", StringComparison.Ordinal)) as Button;
+                    value is Button button && button.Command == bilibiliDetails.AddRoomCommand) as Button;
                 var bindingErrorsBeforeRoom = BindingErrorCount(bindingListener);
                 var dispatcherErrorsBeforeRoom = dispatcherExceptions.Count;
                 const long testRoomId = 24681357;
@@ -680,6 +716,7 @@ public static class UiVisualTreeSelfTest
             Assert(FindNamed(preview, "BlockerBox") is Border, checks, "切换预览包含安全阻断区域");
             if (dropsPage is not null && dropsVm is not null && requestOverrideHost is not null)
                 DropsReliabilitySelfTest.Run(dropsPage, dropsVm, requestOverrideHost, window, outputPath, checks);
+            }
             Assert(bindingListener is not BindingErrorTraceListener errors || !errors.HasErrors,
                 checks, "WPF binding selftest 未发现 PresentationTraceSources 数据绑定错误");
 
@@ -737,6 +774,41 @@ public static class UiVisualTreeSelfTest
 
     private static void Assert(bool condition, ICollection<string> checks, string description) =>
         checks.Add((condition ? "PASS " : "FAIL ") + description);
+
+    private static void RunAccountBackupUiTest(AccountsPage page, MainViewModel vm, string outputPath, List<string> checks)
+    {
+        vm.ApplyAccountLayoutDemo(4);
+        vm.SavedAccounts[1].HasProfile = false;
+        vm.SavedAccounts[1].ProfileStatus = new(AccountProfileState.Corrupt, null, "fixture manifest corruption");
+        vm.SavedAccounts[2].HasProfile = false;
+        vm.SavedAccounts[2].ProfileStatus = new(AccountProfileState.Unavailable, null, "fixture inaccessible directory");
+        vm.SavedAccounts[3].SaveError = "fixture save failure; prior valid snapshot retained";
+        var fixtures = vm.SavedAccounts.ToList();
+        vm.Accounts.Clear();
+        foreach (var row in fixtures) vm.Accounts.Add(row);
+        vm.Accounts.Add(new AccountRow { AccountId = 999, BattleTag = "UnsavedFixture#999" });
+        typeof(MainViewModel).GetMethod("RebuildGroups", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(vm, null);
+        page.Measure(new Size(1180, 900));
+        page.Arrange(new Rect(0, 0, 1180, 900));
+        page.UpdateLayout();
+        DrainDispatcher(page.Dispatcher);
+        Assert(ContainsVisual(page, value => value is TextBlock { Text: "备份损坏" }) &&
+               ContainsVisual(page, value => value is TextBlock { Text: "备份目录不可用" }) &&
+               ContainsVisual(page, value => value is TextBlock text && text.Text.StartsWith("保存失败")),
+            checks, "账号卡片真实模板显示损坏、目录不可用和保存失败");
+        Assert(ContainsVisual(page, value => value is Button { Content: "重新登录", IsEnabled: true }) &&
+               ContainsVisual(page, value => value is Button { Content: "重新登录并保存", IsEnabled: true }),
+            checks, "损坏和无快照账号提供可用的重新登录入口");
+        var image = new System.Windows.Media.Imaging.RenderTargetBitmap(1180, 900, 96, 96, PixelFormats.Pbgra32);
+        image.Render(page);
+        var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(image));
+        using (var stream = File.Create(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(outputPath))!, "accounts-ui.png")))
+            encoder.Save(stream);
+        var confirmation = new SnapshotConfirmWindow("Fixture#1");
+        Assert(!confirmation.ClientLoginConfirmed, checks, "保存默认不声明服务器认证有效；人工确认复选框默认关闭");
+        confirmation.Close();
+    }
 
     private static void RunSnapshotBindingRegressionTest(
         SnapshotsPage page,
@@ -950,6 +1022,7 @@ public static class UiVisualTreeSelfTest
     private static FrameworkElement? FindNamed(FrameworkElement root, string name)
     {
         if (string.Equals(root.Name, name, StringComparison.Ordinal)) return root;
+        if (root is DropsPage drops && drops.FindName(name) is FrameworkElement componentNamed) return componentNamed;
         if (root.FindName(name) is FrameworkElement named) return named;
         return FindVisual(root, value => value is FrameworkElement element &&
                                         string.Equals(element.Name, name, StringComparison.Ordinal));

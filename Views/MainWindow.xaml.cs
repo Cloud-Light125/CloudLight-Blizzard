@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -20,6 +20,8 @@ public partial class MainWindow : Window
 {
     internal static readonly TimeSpan AnnouncementRefreshInterval = TimeSpan.FromMinutes(30);
     private readonly MainViewModel _vm;
+    private readonly bool _isolatedReview;
+    private readonly OverviewPage _overviewPage = new();
     private readonly AccountsPage _accountsPage = new();
     private readonly RegionFilesPage _regionPage = new();
     private readonly StatsPage _statsPage = new();
@@ -62,8 +64,9 @@ public partial class MainWindow : Window
 
     public MainWindow(bool startHidden = false, Services.Drops.PlatformLogSession? logSession = null,
         IInstallerLauncher? installerLauncher = null, AppSettings? settings = null, BattleNetPaths? paths = null,
-        TimeSpan? exitBudgetForSelfTest = null)
+        TimeSpan? exitBudgetForSelfTest = null, bool isolatedReview = false)
     {
+        _isolatedReview = isolatedReview;
         _vm = new MainViewModel(logSession, settings, paths);
         if (exitBudgetForSelfTest is not null) _exitLifecycleCoordinator = new(exitBudgetForSelfTest);
         _installerLaunchCoordinator = new UpdateInstallerLaunchCoordinator(
@@ -96,6 +99,7 @@ public partial class MainWindow : Window
         _regionPage.Initialize(_vm);
         _statsPage.Initialize(_vm);
         _dropsPage.Initialize(_vm);
+        _overviewPage.Initialize(_vm, (DropsViewModel)_dropsPage.DataContext);
         _snapshotsPage.Initialize(_vm);
         _diagnosticsPage.Initialize(_vm);
         _settingsPage.Initialize(_vm);
@@ -105,11 +109,18 @@ public partial class MainWindow : Window
         _settingsPage.InitializeNotificationSettings(_vm);
         _vm.RegionSwitchCompleted += OnRegionSwitchCompleted;
         _vm.DropsHost.EventReceived += OnDropsEventForNotification;
-        _notificationService.Initialize(action => Dispatcher.BeginInvoke(() => HandleNotificationAction(action)));
+        if (!isolatedReview) _notificationService.Initialize(action => Dispatcher.BeginInvoke(() => HandleNotificationAction(action)));
         _accountsPage.OpenStatsRequested += row => { StatsNav.IsChecked = true; _statsPage.SelectAccount(row); };
         _pagesReady = true;
+        SizeChanged += (_, _) =>
+        {
+            if (_isExiting) return;
+            Dispatcher.BeginInvoke(() => new[] { OverviewNav, AccountsNav, RegionNav, StatsNav, DropsNav, SnapshotsNav, DiagnosticsNav, SettingsNav, AboutNav }
+                .FirstOrDefault(nav => nav.IsChecked == true)?.BringIntoView(), DispatcherPriority.Loaded);
+        };
         SelectSavedSection();
 
+        if (isolatedReview) return;
         SetupTray();
         if (startHidden)
         {
@@ -179,6 +190,7 @@ public partial class MainWindow : Window
                 string.Equals(old.Id, item.Id, StringComparison.Ordinal) && old.Revision >= item.Revision))
             : null;
         _announcements = announcements;
+        _overviewPage.UpdateAnnouncements(announcements);
         if (newAnnouncement is not null)
             Notify(new NotificationRequest("CloudLight Blizzard 公告", newAnnouncement.Title,
                 NotificationCategory.Announcements, "accounts", $"announcement:{newAnnouncement.Id}:{newAnnouncement.Revision}"));
@@ -224,14 +236,13 @@ public partial class MainWindow : Window
             dialog.ShowDialog();
             if (dialog.SkipVersion) _vm.UpdateChecks.SkipVersion(result.LatestVersion);
             else if (dialog.Action == UpdateDialogAction.Later) _vm.UpdateChecks.RemindLater();
-            _settingsPage.RefreshUpdateInfo();
+            _aboutPage.RefreshUpdateInfo();
             if (dialog.Action == UpdateDialogAction.OpenRelease)
-                OpenUpdateRelease(result.ReleaseUrl);
+                OpenUpdateRelease(string.IsNullOrWhiteSpace(result.ReleaseUrl) ? UpdateService.ReleasesUrl : result.ReleaseUrl);
             else if (dialog.Action == UpdateDialogAction.InstallDownloaded &&
                       !string.IsNullOrWhiteSpace(dialog.DownloadedInstallerPath))
             {
-                if (await InstallDownloadedUpdate(dialog.DownloadedInstallerPath, dialog.MarkInstallerStarted))
-                    _vm.RecordSuccessfulUpdate(result);
+                await InstallDownloadedUpdate(dialog.DownloadedInstallerPath, dialog.MarkInstallerStarted, result);
             }
             return;
         }
@@ -245,7 +256,7 @@ public partial class MainWindow : Window
             MessageBox.Show("当前没有可用的正式更新。", "软件更新",
                 MessageBoxButton.OK, MessageBoxImage.Information);
         else if (outcome.Kind == UpdateCheckOutcomeKind.Failed)
-            MessageBox.Show(outcome.Result?.ErrorMessage ?? "暂时无法连接更新服务器。", "暂时无法检查更新",
+            MessageBox.Show($"{outcome.Result?.CheckStatusText} {UpdateService.ManualDownloadText}", "检查更新失败",
                 MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
@@ -265,8 +276,8 @@ public partial class MainWindow : Window
 
     internal void OpenUpdateSettings()
     {
-        SettingsNav.IsChecked = true;
-        _settingsPage.FocusUpdateSection();
+        AboutNav.IsChecked = true;
+        _aboutPage.FocusUpdateSection();
     }
 
     private void HandleNotificationAction(string action)
@@ -425,13 +436,14 @@ public partial class MainWindow : Window
         return double.TryParse(value.ToString(), out number) ? number : 0;
     }
 
-    internal async Task<bool> InstallDownloadedUpdate(string installerPath, Action? installerStarted = null)
+    internal async Task<bool> InstallDownloadedUpdate(string installerPath, Action? installerStarted = null,
+        UpdateCheckResult? update = null)
     {
         if (_installerStarted) return true;
         if (_isExiting || _exitCleanupStarted) return false;
         if (!File.Exists(installerPath) || !PersistSettingsBeforeUpdate())
         {
-            MessageBox.Show("安装包不存在或设置无法保存，已取消安装。", "在线更新");
+            ReportUpdateFailure(File.Exists(installerPath) ? "无法保存用户设置，安装已取消。" : "经校验的安装包已不存在。");
             return false;
         }
 
@@ -461,7 +473,12 @@ public partial class MainWindow : Window
             _vm.UpdateDownloader.MarkLaunchingInstaller();
             started = _installerLaunchCoordinator.TryLaunchAndRequestShutdown(installerPath,
                 PersistSettingsBeforeUpdate,
-                () => { _installerStarted = true; installerStarted?.Invoke(); },
+                () =>
+                {
+                    _installerStarted = true;
+                    if (update is not null) _vm.RecordPendingUpdate(update);
+                    installerStarted?.Invoke();
+                },
                 () => { }, out var error);
             if (!started)
             {
@@ -478,8 +495,10 @@ public partial class MainWindow : Window
 
     private void ReportUpdateFailure(string message)
     {
+        _vm.Settings.LastUpdateInstallStatus = $"安装阶段失败 · {message}";
+        _vm.Settings.Save();
         if (UpdateFailureForSelfTest is { } report) report(message);
-        else MessageBox.Show(message, "在线更新", MessageBoxButton.OK, MessageBoxImage.Warning);
+        else MessageBox.Show($"{message}\n{UpdateService.ManualDownloadText}", "安装阶段失败", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
     private bool PersistSettingsBeforeUpdate()
@@ -503,6 +522,7 @@ public partial class MainWindow : Window
         }
         switch (section)
         {
+            case "overview": OverviewNav.IsChecked = true; break;
             case "accounts": AccountsNav.IsChecked = true; break;
             case "region": RegionNav.IsChecked = true; break;
             case "stats": StatsNav.IsChecked = true; break;
@@ -520,6 +540,7 @@ public partial class MainWindow : Window
         if (_isExiting || !_pagesReady || sender is not RadioButton { Tag: string section }) return;
         PageHost.Content = section switch
         {
+            "overview" => _overviewPage,
             "region" => _regionPage,
             "stats" => _statsPage,
             "drops" => _dropsPage,
@@ -534,6 +555,8 @@ public partial class MainWindow : Window
         _vm.Settings.Save();
         await Dispatcher.Yield(DispatcherPriority.Render);
         if (_isExiting) return;
+        ((RadioButton)sender).BringIntoView();
+        if (_isolatedReview) return;
         if (section == "region") await _regionPage.RefreshAsync();
         if (section == "stats") _statsPage.OnPageOpened();
         if (section == "drops") await _dropsPage.RefreshAsync();
@@ -572,6 +595,23 @@ public partial class MainWindow : Window
     internal void OpenDrops()
     {
         DropsNav.IsChecked = true;
+    }
+
+    internal void NavigateTo(string section)
+    {
+        var nav = section switch
+        {
+            "overview" => OverviewNav, "accounts" => AccountsNav, "region" => RegionNav,
+            "stats" => StatsNav, "drops" => DropsNav, "snapshots" => SnapshotsNav,
+            "diagnostics" => DiagnosticsNav, "settings" => SettingsNav, _ => AboutNav,
+        };
+        nav.IsChecked = true;
+    }
+
+    internal void OpenDropsPlatform(DropsPlatform platform)
+    {
+        DropsNav.IsChecked = true;
+        _dropsPage.SelectPlatform(platform);
     }
 
     internal void OpenRegion()
@@ -718,7 +758,7 @@ public partial class MainWindow : Window
         _dropsPage.BeginShutdown();
         _vm.DropsHost.BeginShutdown();
         _accountDrainTask = _vm.BeginShutdownAsync();
-        _settingsPage.CancelUpdateDownload();
+        _aboutPage.CancelUpdateDownload();
         _vm.CancelSwitchPlan();
         if (!_updateCancellationDisposed)
             _updateCancellation.Cancel();
