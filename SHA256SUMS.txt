@@ -1,0 +1,2 @@
+6a49dbfca3e94a586924c1ec19b53e692eea7e961caa2f9255793d37279d6836  CloudLight-Blizzard-3.0.6-win-x64-Setup.exe
+06ac1c3f141ed9e3ba1e2a389bf0c5f67f010033f93d52a934b277ca9899dac7  CloudLight-Blizzard-3.0.6-build-manifest.json
