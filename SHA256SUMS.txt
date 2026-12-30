@@ -1,0 +1,5 @@
+28a5d0fdca46f49bf01b98d6c316954d2f2917215f9002fdcb12531e901648a2  allowed_signers
+de78f98883d21bf93c7a6c33bd323d87e5eaf04ea09a16b0fbee1af4d91fab45  CloudLight-Blizzard-3.0.8-build-manifest.json
+8ed6f3bc7088b8ba9c5bd78c788d821d4d7e9e708945254fd72914916212f913  CloudLight-Blizzard-3.0.8-win-x64-Setup.exe
+2eed021f856bf82ab59222b3225b6f19231e2047aabef66946686295c8e58209  CloudLight-release.pub
+c4c66865cde1e3fae0ce9290d2546e91fa9e6453040b26cddb9ec4302cc682f6  CloudLight.cer
